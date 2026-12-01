@@ -191,19 +191,9 @@ fn view_canvas(ctx: &mut Ctx, a: ViewCanvas) -> ToolResult {
     let img = composite::composite_frame(&ctx.doc.sprite, f);
     let fit = (512 / img.width().max(img.height()).max(1)).max(1);
     let scale = a.scale.unwrap_or(fit).clamp(1, 32);
-    let big = upscale(&img, scale);
+    let big = transform::scale_nearest(&img, scale);
     let png = encode_png(&big).map_err(|e| bad(e.to_string()))?;
     Ok(ToolOutput { text: format!("Frame {} at {scale}x ({}×{} px).", a.frame, img.width(), img.height()), image_png: Some(png), effect: None })
-}
-
-fn upscale(b: &PixelBuffer, s: u32) -> PixelBuffer {
-    let mut out = PixelBuffer::new(b.width() * s, b.height() * s);
-    for y in 0..out.height() as i32 {
-        for x in 0..out.width() as i32 {
-            out.set(x, y, b.get(x / s as i32, y / s as i32).unwrap_or_default());
-        }
-    }
-    out
 }
 
 // ---------- drawing tools ----------

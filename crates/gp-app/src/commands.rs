@@ -1,7 +1,7 @@
 //! Every user action is a `Cmd`. Menus, shortcuts and the command palette all dispatch through
 //! here, so each feature (including those agents can use) has a manual entry point.
 
-use crate::state::Tool;
+use crate::{dock::Workspace, state::Tool};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -66,8 +66,8 @@ pub enum Cmd {
     ClearCel,
     NewTag,
     InBetween,
-    WorkspaceDraw,
-    WorkspaceAnimate,
+    Workspace(Workspace),
+    Export,
     RenameLayer,
     ShowAgents,
     ShowChat,
@@ -92,10 +92,11 @@ impl Cmd {
             Rotate90Ccw, Rotate180, ShiftLeft, ShiftRight, ShiftUp, ShiftDown, Outline, RemoveStrayPixels, ReplaceColor, AddFgToPalette,
             ResetPalette, LoadPalette, SavePalette, NewFrame, DuplicateFrame, DeleteFrame, PrevFrame, NextFrame, FirstFrame,
             LastFrame, MoveFrameLeft, MoveFrameRight, PlayPause, ToggleLoop, ToggleOnion, LinkCelToPrevious, ClearCel, NewTag,
-            InBetween, WorkspaceDraw, WorkspaceAnimate, RenameLayer, ShowAgents, ShowChat, NewChat, ToggleAgentServer, PauseAllAgents, ResumeAllAgents,
+            InBetween, Export, RenameLayer, ShowAgents, ShowChat, NewChat, ToggleAgentServer, PauseAllAgents, ResumeAllAgents,
             AcceptAgentEdit, RejectAgentEdit, CommandPalette, Settings, ToggleTheme,
         ];
         v.extend(crate::state::Tool::ALL.iter().map(|&t| Cmd::Tool(t)));
+        v.extend(crate::dock::Workspace::ALL.iter().map(|&w| Cmd::Workspace(w)));
         v
     }
 
@@ -162,8 +163,8 @@ impl Cmd {
             ClearCel => "Clear Cel".into(),
             NewTag => "New Tag from Selected Frames".into(),
             InBetween => "In-between…".into(),
-            WorkspaceDraw => "Workspace: Draw".into(),
-            WorkspaceAnimate => "Workspace: Animate".into(),
+            Workspace(w) => format!("Workspace: {}", w.name()),
+            Export => "Export…".into(),
             RenameLayer => "Rename Layer…".into(),
             ShowAgents => "Show Agents Panel".into(),
             ShowChat => "Show AI Chat".into(),
@@ -216,8 +217,8 @@ impl Cmd {
             PlayPause => sc(none, Key::Enter),
             ToggleOnion => sc(Modifiers::SHIFT, Key::O),
             InBetween => sc(cmd_shift, Key::I),
-            WorkspaceDraw => sc(cmd, Key::Num1),
-            WorkspaceAnimate => sc(cmd, Key::Num2),
+            Workspace(w) => sc(cmd, [Key::Num1, Key::Num2, Key::Num3][w as usize]),
+            Export => sc(cmd_shift, Key::E),
             RenameLayer => sc(none, Key::F2),
             PauseAllAgents => sc(cmd_shift, Key::P),
             ShowChat => sc(cmd_shift, Key::L),

@@ -11,6 +11,7 @@ mod commands;
 mod dialogs;
 mod dock;
 mod error;
+mod export_panel;
 mod files;
 mod icons;
 mod panels;

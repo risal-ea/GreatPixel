@@ -11,6 +11,8 @@ pub enum AppError {
     Palette(#[from] PaletteError),
     #[error("file error: {0}")]
     File(#[from] std::io::Error),
+    #[error(transparent)]
+    Export(#[from] gp_export::ExportError),
     /// A user-facing message from another layer (e.g. "add an API key first").
     #[error("{0}")]
     Message(String),

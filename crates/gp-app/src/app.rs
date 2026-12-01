@@ -9,6 +9,7 @@ use crate::{
     canvas::Canvas,
     commands::{Cmd, fuzzy_score},
     dialogs::{self, Choice, Discard},
+    export_panel::ExportPanel,
     dock::{self, Tab, Viewer, Workspace},
     error::Outcome,
     files,
@@ -31,6 +32,7 @@ const KEY_ONION: &str = "onion";
 const KEY_WORKSPACE: &str = "workspace";
 const KEY_AGENTS: &str = "agents";
 const KEY_LAYOUT_VERSION: &str = "layout_version";
+const KEY_EXPORT: &str = "export";
 const STATUS_SECONDS: f64 = 4.0;
 /// Longest frame step fed to playback, so a stall doesn't skip many frames at once.
 const MAX_TICK_SECONDS: f32 = 0.1;
@@ -76,7 +78,8 @@ pub struct App {
     agents: Agents,
     workspace: Workspace,
     /// One layout per workspace, indexed like `Workspace::ALL`.
-    docks: [DockState<Tab>; 2],
+    docks: [DockState<Tab>; 3],
+    export: ExportPanel,
     appearance: Appearance,
     icons: Icons,
     dialog: Dialog,
@@ -100,6 +103,7 @@ impl App {
             icons: Icons::new(&cc.egui_ctx, appearance.fg(), appearance.accent()),
             workspace: load(cc, KEY_WORKSPACE).unwrap_or(Workspace::Animate),
             docks,
+            export: ExportPanel::new(load(cc, KEY_EXPORT).unwrap_or_default()),
             timeline: Timeline::default(),
             preview: Preview::default(),
             agents: Agents::new(&cc.egui_ctx, {
@@ -173,8 +177,8 @@ impl App {
                 self.agents.chat.clear();
                 self.show_tab(Tab::Chat)
             }
-            Cmd::WorkspaceDraw => self.set_workspace(Workspace::Draw),
-            Cmd::WorkspaceAnimate => self.set_workspace(Workspace::Animate),
+            Cmd::Workspace(w) => self.set_workspace(w),
+            Cmd::Export => self.set_workspace(Workspace::Export),
             Cmd::CommandPalette => {
                 self.palette_ui = CommandPalette { open: true, ..Default::default() };
                 Ok(None)
@@ -388,7 +392,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 menu_items(ui, &[Cmd::NewSprite, Cmd::Open, Cmd::Save, Cmd::SaveAs], cmds);
                 ui.separator();
-                menu_items(ui, &[Cmd::ImportPng, Cmd::ExportPng], cmds);
+                menu_items(ui, &[Cmd::ImportPng, Cmd::Export, Cmd::ExportPng], cmds);
                 ui.separator();
                 menu_items(ui, &[Cmd::Settings], cmds);
             });
@@ -436,7 +440,7 @@ impl App {
             ui.menu_button("View", |ui| {
                 menu_items(ui, &[Cmd::ZoomIn, Cmd::ZoomOut, Cmd::ZoomFit, Cmd::Zoom100, Cmd::ToggleGrid, Cmd::ToggleTheme], cmds);
                 ui.separator();
-                menu_items(ui, &[Cmd::WorkspaceDraw, Cmd::WorkspaceAnimate], cmds);
+                menu_items(ui, &Workspace::ALL.map(Cmd::Workspace), cmds);
                 for tab in Tab::OPTIONAL {
                     let open = self.dock_mut().find_tab(&tab).is_some();
                     if ui.add_enabled(!open, egui::Button::new(format!("Show {}", tab.title()))).clicked() {
@@ -457,8 +461,9 @@ impl App {
                 }
                 ui.separator();
                 self.agent_indicator(ui, cmds);
-                for (w, c) in Workspace::ALL.iter().rev().zip([Cmd::WorkspaceAnimate, Cmd::WorkspaceDraw]) {
-                    if ui.selectable_label(self.workspace == *w, w.name()).on_hover_text(c.shortcut_text(ui.ctx())).clicked() {
+                for w in Workspace::ALL.into_iter().rev() {
+                    let c = Cmd::Workspace(w);
+                    if ui.selectable_label(self.workspace == w, w.name()).on_hover_text(c.shortcut_text(ui.ctx())).clicked() {
                         cmds.push(c);
                     }
                 }
@@ -642,6 +647,8 @@ impl eframe::App for App {
             agents: &mut self.agents,
             agent_action: None,
             chat_action: None,
+            export: &mut self.export,
+            export_requested: false,
             cmds: &mut cmds,
             icons: &self.icons,
             renaming: &mut self.renaming,
@@ -655,7 +662,12 @@ impl eframe::App for App {
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
         });
-        let (error, agent_action, chat_action) = (viewer.error.take(), viewer.agent_action.take(), viewer.chat_action.take());
+        let (error, agent_action, chat_action, export_requested) =
+            (viewer.error.take(), viewer.agent_action.take(), viewer.chat_action.take(), viewer.export_requested);
+        if export_requested {
+            let r = files::export(&self.doc.sprite, &self.export.settings);
+            self.report(&ctx, r);
+        }
         if let Some(a) = chat_action {
             let r = self.chat_action(a);
             self.report(&ctx, r);
@@ -687,6 +699,7 @@ impl eframe::App for App {
         eframe::set_value(storage, KEY_WORKSPACE, &self.workspace);
         eframe::set_value(storage, KEY_AGENTS, &self.agents.settings);
         eframe::set_value(storage, KEY_LAYOUT_VERSION, &dock::LAYOUT_VERSION);
+        eframe::set_value(storage, KEY_EXPORT, &self.export.settings);
         for (w, dock) in Workspace::ALL.iter().zip(&self.docks) {
             eframe::set_value(storage, w.storage_key(), dock);
         }

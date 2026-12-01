@@ -30,10 +30,11 @@ cargo clippy --workspace --all-targets -- -D warnings  # must be clean before co
 | `crates/gp-tools` | The one tool registry for every automated caller (MCP agents, built-in chat, tests): name, description, JSON schema from the args struct, handler. Pixel text encoding (`encode.rs`). | gp-core, gp-inbetween |
 | `crates/gp-live` | Agent sessions: `Hub` (async side) and `Engine` (UI thread): queue, pause/stop, approve mode, stroke playback, undo-session. | gp-core, gp-tools |
 | `crates/gp-mcp` | MCP server (rmcp): Streamable HTTP on 127.0.0.1 with a bearer token, plus the stdio bridge. | gp-live, gp-tools |
+| `crates/gp-export` | Exports: sprite sheet (grid/packed) + Aseprite JSON, GIF, MP4 (pipes into ffmpeg), Godot 4 SpriteFrames `.tres`, Unity `.meta` + `.anim`. Each format is a pure function returning `OutputFile`s; ids are derived from names (FNV) so re-exports keep engine references. | gp-core |
 | `crates/gp-ai` | Built-in chat: provider-neutral messages, Claude adapter (raw HTTP + SSE, Messages API `2026-10-21`), OpenAI-compatible adapter, agent loop, pricing, OS-keychain API keys. Tool calls go through `gp-live`, so chat edits behave exactly like MCP agents. | gp-live, gp-tools |
 | `crates/gp-app` | The egui/eframe application. | everything above |
 
-Planned crates (see plan): `gp-render` (GPU compositing), `gp-export`.
+Planned crates (see plan): `gp-render` (GPU compositing). Tiles (tileset model, tilemap layers, Tiled export) are the rest of M5.
 
 ### Inside `gp-app`
 - `commands.rs`: `Cmd` lists **every** user action, with its label and default shortcut. Menus, shortcuts and the command palette all dispatch `Cmd`s.
@@ -41,6 +42,7 @@ Planned crates (see plan): `gp-render` (GPU compositing), `gp-export`.
 - `actions.rs`: the application layer. It runs `Cmd`s that change the document, with no widgets and no file dialogs, so it is unit-testable and reusable by agents.
 - `files.rs`: file dialogs and disk IO.
 - `agents.rs`: owns the `gp-live` engine, the MCP server and the chat, and turns their state into plain overlay data (`Overlay`) for views. `agents_panel.rs` is the Agents tab and the "Connect an agent" settings.
+- `export_panel.rs`: the Export tab (format, scope, options, live sheet preview); `files::export` writes the files.
 - `chat.rs` (application layer: conversation, background job, provider from settings) and `chat_panel.rs` (view + AI provider settings).
 - `app.rs`: the shell only. It routes `Cmd`s (`actions::apply` first, then app-level commands), draws the chrome, and owns dialogs.
 - `dialogs.rs`, `canvas.rs`, `timeline.rs`, `preview.rs`, `panels.rs`, `dock.rs`: views.

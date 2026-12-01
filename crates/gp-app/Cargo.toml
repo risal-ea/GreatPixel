@@ -10,6 +10,7 @@ egui = "0.37.0"
 egui_dock = { version = "0.22.0", features = ["serde"] }
 gp-ai = { version = "0.1.0", path = "../gp-ai" }
 gp-core = { version = "0.1.0", path = "../gp-core" }
+gp-export = { version = "0.1.0", path = "../gp-export" }
 gp-inbetween = { version = "0.1.0", path = "../gp-inbetween" }
 gp-live = { version = "0.1.0", path = "../gp-live" }
 gp-mcp = { version = "0.1.0", path = "../gp-mcp" }

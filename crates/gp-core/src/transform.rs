@@ -110,6 +110,21 @@ pub fn replace_color(b: &PixelBuffer, from: Rgba, to: Rgba) -> PixelBuffer {
     out
 }
 
+/// Nearest-neighbour upscale by an integer factor (pixel art stays crisp).
+pub fn scale_nearest(b: &PixelBuffer, factor: u32) -> PixelBuffer {
+    let s = factor.max(1);
+    if s == 1 {
+        return b.clone();
+    }
+    let mut out = PixelBuffer::new(b.width() * s, b.height() * s);
+    let w = out.width() as usize;
+    for (i, p) in out.pixels_mut().iter_mut().enumerate() {
+        let (x, y) = ((i % w) as u32 / s, (i / w) as u32 / s);
+        *p = b.get(x as i32, y as i32).unwrap_or_default();
+    }
+    out
+}
+
 /// Applies `op` to only the pixels inside `rect` (the region is cut out, transformed, pasted back).
 pub fn apply_in_rect(b: &PixelBuffer, rect: Rect, op: impl Fn(&PixelBuffer) -> PixelBuffer) -> PixelBuffer {
     let sub = PixelBuffer::from_pixels(rect.w, rect.h, b.copy_rect(rect)).expect("rect inside buffer");
@@ -139,6 +154,14 @@ mod tests {
         let mut b = PixelBuffer::new(w, h);
         b.set(x, y, Rgba::BLACK);
         b
+    }
+
+    #[test]
+    fn scale_nearest_duplicates_pixels() {
+        let s = scale_nearest(&dot(2, 1, 1, 0), 3);
+        assert_eq!((s.width(), s.height()), (6, 3));
+        assert_eq!(s.get(5, 2), Some(Rgba::BLACK));
+        assert_eq!(s.get(2, 2), Some(Rgba::TRANSPARENT));
     }
 
     #[test]
