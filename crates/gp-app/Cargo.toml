@@ -1,0 +1,20 @@
+[package]
+name = "gp-app"
+default-run = "greatpixel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "persistence", "accesskit", "wayland", "x11"] }
+egui = "0.37.0"
+egui_dock = { version = "0.22.0", features = ["serde"] }
+gp-core = { version = "0.1.0", path = "../gp-core" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[[bin]]
+name = "greatpixel"
+path = "src/main.rs"

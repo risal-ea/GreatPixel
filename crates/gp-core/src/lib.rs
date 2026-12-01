@@ -1,0 +1,20 @@
+//! GreatPixel core: document model, pixel operations, undo history and file IO.
+//! No GUI and no async — everything here is deterministic and unit-tested.
+
+pub mod buffer;
+pub mod color;
+pub mod composite;
+pub mod document;
+pub mod history;
+pub mod io;
+pub mod palette;
+pub mod raster;
+pub mod sprite;
+pub mod transform;
+
+pub use buffer::{PixelBuffer, Rect};
+pub use color::Rgba;
+pub use document::{Document, EditError, EditResult};
+pub use history::Owner;
+pub use palette::Palette;
+pub use sprite::{Cel, CelDataId, Frame, FrameId, Layer, LayerId, Sprite, Structure, Tag, TagDirection};
