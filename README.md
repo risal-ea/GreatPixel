@@ -1,16 +1,14 @@
 # GreatPixel
 
-Pixel art and sprite animation editor for games. Native Rust, GPU-rendered, for macOS, Windows and Linux.
-
-Works fully by hand. AI agents are optional, and you watch them draw live.
+AI-powered pixel art and sprite animation editor for games. Describe a sprite or an animation and watch an agent draw it live, pixel by pixel. Native Rust, GPU-rendered, for macOS, Windows and Linux.
 
 ## Features
 
-- **Draw:** pencil, shapes, fill, select/move, mirror, pixel-perfect strokes, layers, palettes
-- **Animate:** timeline, tags, onion skin, preview, in-betweening (algorithmic or AI)
-- **Tiles:** tilesets, tilemap layers, tile brush, 3×3 terrain variants
+- **AI agents:** built-in chat (Claude or any OpenAI-compatible model), plus a local MCP server for Claude Code, Claude Desktop and Cursor. Pause, approve or undo any agent edit.
+- **Animate:** AI in-betweening, timeline, tags, onion skin, live preview
+- **Tiles:** tilesets, tilemap layers, 3×3 terrain variants
+- **Draw:** pencil, shapes, fill, selection, mirror, layers, palettes
 - **Export:** sprite sheet + JSON (Aseprite format), GIF, MP4, Godot 4, Unity, Tiled
-- **AI:** built-in chat (Claude or any OpenAI-compatible model) and a local MCP server for Claude Code, Claude Desktop and Cursor. Every agent edit can be paused, approved or undone.
 
 ## Run
 
