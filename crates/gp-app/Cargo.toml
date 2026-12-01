@@ -3,6 +3,7 @@ name = "gp-app"
 default-run = "greatpixel"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "persistence", "accesskit", "wayland", "x11"] }

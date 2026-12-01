@@ -36,3 +36,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Architecture and conventions: [CLAUDE.md](CLAUDE.md). Roadmap: [docs/PLAN.md](docs/PLAN.md).
+
+## License
+
+[MIT](LICENSE)
