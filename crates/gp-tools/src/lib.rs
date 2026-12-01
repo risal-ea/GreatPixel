@@ -12,6 +12,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::OnceLock;
 
+/// How to use these tools well. Shared by every agent surface (MCP instructions, chat system prompt).
+pub const AGENT_GUIDE: &str = "GreatPixel is a pixel art and animation editor; the user watches your edits live and can pause, \
+reject or undo them. Start with get_document_info. Draw sprites with draw_grid (one character per pixel, legend from the \
+palette; add colors with add_palette_colors first). Check your work with view_canvas. Frames are 1-based. Locked layers are \
+read-only. If a call says you were stopped, stop.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
     /// Never changes the document.

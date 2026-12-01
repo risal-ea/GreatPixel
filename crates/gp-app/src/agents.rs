@@ -1,7 +1,12 @@
 //! Application layer for AI agents: owns the live-session engine and the MCP server, and turns
 //! engine state into plain overlay data for the views (so views never depend on gp-live types).
 
-use crate::{commands::Cmd, error::Outcome, state::EditorState};
+use crate::{
+    chat::{AfterJob, AiSettings, Chat},
+    commands::Cmd,
+    error::Outcome,
+    state::EditorState,
+};
 use egui::Color32;
 use gp_core::{Document, PixelBuffer};
 use gp_live::{Engine, Hub, SessionId, SessionState};
@@ -18,11 +23,13 @@ pub struct AgentSettings {
     pub server_enabled: bool,
     pub port: u16,
     pub token: String,
+    /// Built-in chat provider settings.
+    pub ai: AiSettings,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { ai_enabled: true, server_enabled: false, port: DEFAULT_PORT, token: ConnectionInfo::new_token() }
+        Self { ai_enabled: true, server_enabled: false, port: DEFAULT_PORT, token: ConnectionInfo::new_token(), ai: AiSettings::default() }
     }
 }
 
@@ -56,6 +63,9 @@ pub struct Agents {
     server: Option<McpServer>,
     pub settings: AgentSettings,
     pub server_error: Option<String>,
+    pub chat: Chat,
+    /// API key being typed in settings (never persisted).
+    pub key_input: String,
 }
 
 pub fn color(c: [u8; 3]) -> Color32 {
@@ -66,7 +76,7 @@ impl Agents {
     pub fn new(ctx: &egui::Context, settings: AgentSettings) -> Self {
         let ctx = ctx.clone();
         let (hub, engine) = Engine::new(move || ctx.request_repaint());
-        let mut a = Self { engine, hub, server: None, settings, server_error: None };
+        let mut a = Self { engine, hub, server: None, settings, server_error: None, chat: Chat::new(), key_input: String::new() };
         a.sync_server();
         a
     }
@@ -109,9 +119,16 @@ impl Agents {
         self.sync_server();
     }
 
-    /// Advances sessions; returns true while agents need repaints.
+    /// Advances sessions and the chat; returns true while agents need repaints.
     pub fn update(&mut self, doc: &mut Document, st: &mut EditorState, now: f64) -> bool {
         let up = self.engine.update(doc, now);
+        if let Some(after) = self.chat.poll() {
+            self.tidy(doc, &after);
+        }
+        // A chat session the user stopped can't take more calls; the next message opens a new one.
+        if self.chat.session().and_then(|id| self.engine.session(id)).is_some_and(|s| s.state == SessionState::Stopped) {
+            self.chat.drop_session();
+        }
         if let Some(f) = up.follow_frame {
             st.active_frame = f;
         }
@@ -124,7 +141,27 @@ impl Agents {
         if up.busy {
             st.clamp_to(doc);
         }
-        up.busy
+        up.busy || self.chat.is_running()
+    }
+
+    /// Sends a chat message; `context` describes what the user is looking at.
+    pub fn send_chat(&mut self, text: String, context: String, after: Option<AfterJob>) -> Outcome {
+        self.chat.send(&self.hub, &self.settings.ai, text, context, after).map_err(crate::error::AppError::Message)?;
+        Ok(None)
+    }
+
+    /// After an AI in-between: clear stray pixels on the generated frames, owned by the chat session
+    /// so "Undo session" removes it too.
+    fn tidy(&mut self, doc: &mut Document, after: &AfterJob) {
+        let owner = self.chat.session().map_or(gp_core::Owner::User, gp_core::Owner::Agent);
+        doc.begin(owner, "Remove stray pixels");
+        for f in after.frames.clone() {
+            let Ok(frame) = doc.frame_id(f) else { continue };
+            for &l in &after.layers {
+                let _ = doc.transform_cel(owner, "Remove stray pixels", l, frame, None, gp_core::transform::remove_stray_pixels);
+            }
+        }
+        doc.commit();
     }
 
     pub fn overlay(&self, frame: usize) -> Overlay<'_> {

@@ -13,16 +13,11 @@ use rmcp::{
 use base64::Engine as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const INSTRUCTIONS: &str = "GreatPixel is a pixel art and animation editor; the user watches your edits live and can pause, \
-reject or undo them. Start with get_document_info. Draw sprites with draw_grid (one character per pixel, legend from the \
-palette; add colors with add_palette_colors first). Check your work with view_canvas. Frames are 1-based. Locked layers are \
-read-only. If a call says you were stopped, stop.";
-
 /// Server metadata shared by the in-app server and the stdio bridge.
 pub fn server_config() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("greatpixel", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(gp_tools::AGENT_GUIDE)
 }
 
 /// The shared tool registry in MCP form (built once).

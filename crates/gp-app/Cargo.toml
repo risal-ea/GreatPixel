@@ -8,6 +8,7 @@ edition = "2024"
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "persistence", "accesskit", "wayland", "x11"] }
 egui = "0.37.0"
 egui_dock = { version = "0.22.0", features = ["serde"] }
+gp-ai = { version = "0.1.0", path = "../gp-ai" }
 gp-core = { version = "0.1.0", path = "../gp-core" }
 gp-inbetween = { version = "0.1.0", path = "../gp-inbetween" }
 gp-live = { version = "0.1.0", path = "../gp-live" }
@@ -19,6 +20,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+tokio-util = "0.7.20"
 
 [[bin]]
 name = "greatpixel"

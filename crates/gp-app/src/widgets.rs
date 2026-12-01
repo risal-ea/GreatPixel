@@ -52,3 +52,8 @@ pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
+
+/// Shown in AI panels while AI features are switched off.
+pub fn ai_off_notice(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("AI features are off. Turn them on in Settings > Agents.").weak());
+}

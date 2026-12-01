@@ -5,6 +5,8 @@ mod agents;
 mod agents_panel;
 mod app;
 mod canvas;
+mod chat;
+mod chat_panel;
 mod commands;
 mod dialogs;
 mod dock;

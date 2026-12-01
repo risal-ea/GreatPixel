@@ -11,6 +11,9 @@ pub enum AppError {
     Palette(#[from] PaletteError),
     #[error("file error: {0}")]
     File(#[from] std::io::Error),
+    /// A user-facing message from another layer (e.g. "add an API key first").
+    #[error("{0}")]
+    Message(String),
 }
 
 /// Result of a command: an optional status-bar message on success.

@@ -19,7 +19,7 @@ pub enum PanelAction {
 
 pub fn ui(ui: &mut egui::Ui, agents: &mut Agents, icons: &Icons, cmds: &mut Vec<Cmd>) -> Option<PanelAction> {
     if !agents.settings.ai_enabled {
-        ui.label(RichText::new("AI features are off. Turn them on in Settings → Agents.").weak());
+        crate::widgets::ai_off_notice(ui);
         return None;
     }
     let mut action = None;

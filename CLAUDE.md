@@ -30,16 +30,18 @@ cargo clippy --workspace --all-targets -- -D warnings  # must be clean before co
 | `crates/gp-tools` | The one tool registry for every automated caller (MCP agents, built-in chat, tests): name, description, JSON schema from the args struct, handler. Pixel text encoding (`encode.rs`). | gp-core, gp-inbetween |
 | `crates/gp-live` | Agent sessions: `Hub` (async side) and `Engine` (UI thread): queue, pause/stop, approve mode, stroke playback, undo-session. | gp-core, gp-tools |
 | `crates/gp-mcp` | MCP server (rmcp): Streamable HTTP on 127.0.0.1 with a bearer token, plus the stdio bridge. | gp-live, gp-tools |
+| `crates/gp-ai` | Built-in chat: provider-neutral messages, Claude adapter (raw HTTP + SSE, Messages API `2026-10-21`), OpenAI-compatible adapter, agent loop, pricing, OS-keychain API keys. Tool calls go through `gp-live`, so chat edits behave exactly like MCP agents. | gp-live, gp-tools |
 | `crates/gp-app` | The egui/eframe application. | everything above |
 
-Planned crates (see plan): `gp-render` (GPU compositing), `gp-ai` (built-in chat), `gp-export`.
+Planned crates (see plan): `gp-render` (GPU compositing), `gp-export`.
 
 ### Inside `gp-app`
 - `commands.rs`: `Cmd` lists **every** user action, with its label and default shortcut. Menus, shortcuts and the command palette all dispatch `Cmd`s.
 - `state.rs`: `EditorState` (tool, colors, view, selection, playback). `apply_view_cmd` handles commands that only touch this state.
 - `actions.rs`: the application layer. It runs `Cmd`s that change the document, with no widgets and no file dialogs, so it is unit-testable and reusable by agents.
 - `files.rs`: file dialogs and disk IO.
-- `agents.rs`: owns the `gp-live` engine and the MCP server, and turns their state into plain overlay data (`Overlay`) for views. `agents_panel.rs` is the Agents tab and the "Connect an agent" settings.
+- `agents.rs`: owns the `gp-live` engine, the MCP server and the chat, and turns their state into plain overlay data (`Overlay`) for views. `agents_panel.rs` is the Agents tab and the "Connect an agent" settings.
+- `chat.rs` (application layer: conversation, background job, provider from settings) and `chat_panel.rs` (view + AI provider settings).
 - `app.rs`: the shell only. It routes `Cmd`s (`actions::apply` first, then app-level commands), draws the chrome, and owns dialogs.
 - `dialogs.rs`, `canvas.rs`, `timeline.rs`, `preview.rs`, `panels.rs`, `dock.rs`: views.
 - `icons.rs`: pixel-art icons authored as 16×16 character grids. Use these, never emoji or font glyphs: egui 0.37's bundled fonts lack most symbols, which render as empty boxes.
@@ -61,6 +63,13 @@ Planned crates (see plan): `gp-render` (GPU compositing), `gp-ai` (built-in chat
 - `egui::Id::new` is deprecated: use `egui::Id::unique(…)`. `TabViewer` requires `fn id(&mut self, tab) -> Id`.
 - Menus: `egui::MenuBar::new().ui(ui, …)`, `ui.menu_button`, `ui.menu_image_button`, `ui.close()`.
 - Images: `egui::Image::from_texture((tex_id, size))`, `Button::image`, `Button::image_and_text`.
+- The bundled fonts lack many symbols (→ ≈ ● ⌘ ⏵ …): they render as empty boxes. Use ASCII (`>`, `~`), pixel icons (`icons.rs`) or drawn shapes (`widgets::status_dot`).
+- Adding a panel to the default layouts? Bump `dock::LAYOUT_VERSION` so saved layouts are replaced once.
+
+## Claude API notes (gp-ai)
+- No official Rust SDK: raw HTTP. Headers `x-api-key`, `anthropic-version: 2026-10-21`, `anthropic-beta: server-side-fallback-2026-07-01` (not for Haiku). Default model `claude-opus-5-5`, `thinking: {type: "adaptive"}`, `output_config.effort` set explicitly. No `temperature`/`top_p`, no forced `tool_choice`, no prefill.
+- Tools use `eager_input_streaming: true`, so tool input can be invalid JSON: it's marked (`INVALID_JSON_KEY`) and answered with an `INVALID_JSON` error result, never executed. Never run tools from a turn that stopped on `refusal` or `max_tokens`.
+- Replay non-text blocks (thinking, fallback) verbatim (`Block::Opaque`). After a mid-stream fallback, drop everything but text before the last `fallback` block.
 
 ## rmcp 3.12 notes
 - `ServerHandler` methods are implemented as `async fn`. Tool errors the model should read go back as `Ok(CallToolResult::error(..).into())`, not `Err`.

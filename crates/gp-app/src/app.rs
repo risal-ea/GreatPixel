@@ -4,10 +4,12 @@ use crate::{
     actions,
     agents::{AgentSettings, Agents},
     agents_panel::{self, PanelAction},
+    chat::AfterJob,
+    chat_panel::ChatAction,
     canvas::Canvas,
     commands::{Cmd, fuzzy_score},
     dialogs::{self, Choice, Discard},
-    dock::{Tab, Viewer, Workspace},
+    dock::{self, Tab, Viewer, Workspace},
     error::Outcome,
     files,
     icons::{Icon, Icons},
@@ -28,6 +30,7 @@ const KEY_TOOL_OPTIONS: &str = "tool_options";
 const KEY_ONION: &str = "onion";
 const KEY_WORKSPACE: &str = "workspace";
 const KEY_AGENTS: &str = "agents";
+const KEY_LAYOUT_VERSION: &str = "layout_version";
 const STATUS_SECONDS: f64 = 4.0;
 /// Longest frame step fed to playback, so a stall doesn't skip many frames at once.
 const MAX_TICK_SECONDS: f32 = 0.1;
@@ -91,7 +94,8 @@ impl App {
         let mut st = EditorState::new(doc.structure().layers[0].id);
         st.options = load::<ToolOptions>(cc, KEY_TOOL_OPTIONS).unwrap_or_default();
         st.onion = load::<Onion>(cc, KEY_ONION).unwrap_or_default();
-        let docks = Workspace::ALL.map(|w| load(cc, w.storage_key()).unwrap_or_else(|| w.default_layout()));
+        let layouts_current = load::<u32>(cc, KEY_LAYOUT_VERSION) == Some(dock::LAYOUT_VERSION);
+        let docks = Workspace::ALL.map(|w| layouts_current.then(|| load(cc, w.storage_key())).flatten().unwrap_or_else(|| w.default_layout()));
         let mut app = Self {
             icons: Icons::new(&cc.egui_ctx, appearance.fg(), appearance.accent()),
             workspace: load(cc, KEY_WORKSPACE).unwrap_or(Workspace::Animate),
@@ -164,6 +168,11 @@ impl App {
                 self.show_tab(Tab::Layers)
             }
             Cmd::ShowAgents => self.show_tab(Tab::Agents),
+            Cmd::ShowChat => self.show_tab(Tab::Chat),
+            Cmd::NewChat => {
+                self.agents.chat.clear();
+                self.show_tab(Tab::Chat)
+            }
             Cmd::WorkspaceDraw => self.set_workspace(Workspace::Draw),
             Cmd::WorkspaceAnimate => self.set_workspace(Workspace::Animate),
             Cmd::CommandPalette => {
@@ -248,6 +257,70 @@ impl App {
     fn set_workspace(&mut self, w: Workspace) -> Outcome {
         self.workspace = w;
         Ok(None)
+    }
+
+    /// One line telling the assistant what the user is looking at.
+    fn editor_context(&self) -> String {
+        let s = self.doc.structure();
+        let layer = s.layer(self.st.active_layer).map_or("?", |l| l.name.as_str());
+        let mut ctx = format!("[Editor] canvas {}×{}, frame {} of {}, active layer \"{layer}\"", s.width, s.height, self.st.active_frame + 1, s.frames.len());
+        if let Some(tag) = &self.st.active_tag {
+            ctx.push_str(&format!(", playing tag \"{tag}\""));
+        }
+        if let Some(r) = self.st.selection.filter(|_| self.agents.chat.include_selection) {
+            ctx.push_str(&format!(", selection x={} y={} w={} h={}", r.x, r.y, r.w, r.h));
+        }
+        ctx
+    }
+
+    fn chat_action(&mut self, a: ChatAction) -> Outcome {
+        match a {
+            ChatAction::Send => {
+                let text = std::mem::take(&mut self.agents.chat.input).trim().to_owned();
+                let context = self.editor_context();
+                self.agents.send_chat(text, context, None)
+            }
+            ChatAction::Stop => {
+                self.agents.chat.stop();
+                Ok(None)
+            }
+            ChatAction::Clear => {
+                self.agents.chat.clear();
+                Ok(None)
+            }
+            ChatAction::OpenSettings => self.show(Dialog::Settings),
+        }
+    }
+
+    /// AI in-betweening: insert placeholder frames now (one undo step), then ask the assistant to
+    /// redraw them; stray pixels are tidied when it finishes.
+    fn ai_inbetween(&mut self, p: actions::InBetweenParams, hint: &str) -> Outcome {
+        let chat = &self.agents.chat;
+        if !chat.has_key(self.agents.settings.ai.provider) {
+            return Err(crate::error::AppError::Message(crate::chat::NEED_KEY.into()));
+        }
+        if chat.is_running() {
+            return Err(crate::error::AppError::Message("The assistant is busy; stop it or wait.".into()));
+        }
+        let s = self.doc.structure();
+        let layers: Vec<gp_core::LayerId> =
+            s.layers.iter().filter(|l| !l.locked && (!p.active_layer_only || l.id == self.st.active_layer)).map(|l| l.id).collect();
+        let names = layers.iter().filter_map(|&l| s.layer(l)).map(|l| format!("\"{}\"", l.name)).collect::<Vec<_>>().join(", ");
+        actions::insert_inbetweens(&mut self.doc, &mut self.st, &actions::InBetweenParams { mode: gp_inbetween::TweenMode::Hold, ..p })?;
+        let (key_a, first, last, key_b) = (p.from + 1, p.from + 2, p.from + 1 + p.count, p.to + 1 + p.count);
+        let hint = if hint.trim().is_empty() { String::new() } else { format!(" Motion: {}.", hint.trim()) };
+        let prompt = format!(
+            "In-between task. Frames {key_a} and {key_b} are keyframes. Frames {first}–{last} are placeholders I inserted between them \
+             (copies of the nearest keyframe). For layer(s) {names}, redraw each placeholder so the motion progresses evenly from \
+             frame {key_a} to frame {key_b}.{hint} First read both keyframes with read_pixels for each layer, then draw each \
+             placeholder with draw_grid (erase: true, covering the layer's whole area) using only palette colors. Don't change the \
+             keyframes or other layers. Finish with a one-line summary."
+        );
+        let after = AfterJob { frames: p.from + 1..=p.from + p.count, layers };
+        let context = self.editor_context();
+        self.agents.send_chat(prompt, context, Some(after))?;
+        self.show_tab(Tab::Chat)?;
+        Ok(Some(format!("Inserted {} placeholder frame(s); the assistant is drawing them", p.count)))
     }
 
     /// Brings a tab to the front, re-adding it if the user closed it.
@@ -343,7 +416,7 @@ impl App {
                 ui.menu_button("Rotate", |ui| menu_items(ui, &[Cmd::Rotate90Cw, Cmd::Rotate90Ccw, Cmd::Rotate180], cmds));
                 ui.menu_button("Shift", |ui| menu_items(ui, &[Cmd::ShiftLeft, Cmd::ShiftRight, Cmd::ShiftUp, Cmd::ShiftDown], cmds));
                 ui.separator();
-                menu_items(ui, &[Cmd::Outline, Cmd::ReplaceColor], cmds);
+                menu_items(ui, &[Cmd::Outline, Cmd::RemoveStrayPixels, Cmd::ReplaceColor], cmds);
             });
             ui.menu_button("Tools", |ui| {
                 menu_items(ui, &Tool::ALL.map(Cmd::Tool), cmds);
@@ -353,6 +426,8 @@ impl App {
             ui.menu_button("Palette", |ui| menu_items(ui, &panels::PALETTE_CMDS, cmds));
             if self.agents.settings.ai_enabled {
                 ui.menu_button("Agents", |ui| {
+                    menu_items(ui, &[Cmd::ShowChat, Cmd::NewChat], cmds);
+                    ui.separator();
                     menu_items(ui, &[Cmd::ShowAgents, Cmd::ToggleAgentServer, Cmd::PauseAllAgents, Cmd::ResumeAllAgents], cmds);
                     ui.separator();
                     menu_items(ui, &[Cmd::Settings], cmds);
@@ -397,8 +472,8 @@ impl App {
             return;
         }
         let n = self.agents.engine.connected_count();
-        if n > 0 && self.icons.button(ui, Icon::Pause, "Pause all agents (⌘⇧P)").clicked() {
-            cmds.push(Cmd::PauseAllAgents);
+        if n > 0 {
+            self.icons.cmd_button(ui, Icon::Pause, Cmd::PauseAllAgents, cmds);
         }
         let on = self.agents.server_running();
         let dot = if on { egui::Color32::from_rgb(0, 158, 115) } else { ui.visuals().weak_text_color() };
@@ -481,22 +556,22 @@ impl App {
             },
             Dialog::InBetween(d) => match d.show(ctx, &self.doc, &self.st) {
                 Choice::Ok => {
-                    let params = d.params;
+                    let (params, ai, hint) = (d.params, d.ai, std::mem::take(&mut d.hint));
                     self.dialog = Dialog::None;
-                    actions::insert_inbetweens(&mut self.doc, &mut self.st, &params)
+                    if ai { self.ai_inbetween(params, &hint) } else { actions::insert_inbetweens(&mut self.doc, &mut self.st, &params) }
                 }
                 Choice::Cancel => self.show(Dialog::None),
                 Choice::Pending => Ok(None),
             },
             Dialog::Settings => {
-                let (changed, open) = dialogs::settings(ctx, &mut self.appearance, &mut self.st.view.show_grid, &mut self.agents);
+                let (changed, open, status) = dialogs::settings(ctx, &mut self.appearance, &mut self.st.view.show_grid, &mut self.agents);
                 if changed {
                     self.apply_appearance(ctx);
                 }
                 if !open {
                     self.dialog = Dialog::None;
                 }
-                Ok(None)
+                Ok(status)
             }
             Dialog::ConfirmDiscard(next) => {
                 let next = *next;
@@ -566,6 +641,7 @@ impl eframe::App for App {
             preview: &mut self.preview,
             agents: &mut self.agents,
             agent_action: None,
+            chat_action: None,
             cmds: &mut cmds,
             icons: &self.icons,
             renaming: &mut self.renaming,
@@ -579,7 +655,11 @@ impl eframe::App for App {
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
         });
-        let (error, agent_action) = (viewer.error.take(), viewer.agent_action.take());
+        let (error, agent_action, chat_action) = (viewer.error.take(), viewer.agent_action.take(), viewer.chat_action.take());
+        if let Some(a) = chat_action {
+            let r = self.chat_action(a);
+            self.report(&ctx, r);
+        }
         if let Some(e) = error {
             self.report(&ctx, Ok(Some(e)));
         }
@@ -606,6 +686,7 @@ impl eframe::App for App {
         eframe::set_value(storage, KEY_ONION, &self.st.onion);
         eframe::set_value(storage, KEY_WORKSPACE, &self.workspace);
         eframe::set_value(storage, KEY_AGENTS, &self.agents.settings);
+        eframe::set_value(storage, KEY_LAYOUT_VERSION, &dock::LAYOUT_VERSION);
         for (w, dock) in Workspace::ALL.iter().zip(&self.docks) {
             eframe::set_value(storage, w.storage_key(), dock);
         }

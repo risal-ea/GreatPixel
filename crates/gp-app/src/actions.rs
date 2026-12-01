@@ -229,6 +229,7 @@ fn pixel_effect(cmd: Cmd, st: &EditorState) -> Option<(&'static str, PixelOp)> {
             let c = st.fg;
             ("Outline", Box::new(move |b| transform::outline(b, c, false)))
         }
+        Cmd::RemoveStrayPixels => ("Remove stray pixels", Box::new(transform::remove_stray_pixels)),
         Cmd::ClearSelection if st.selection.is_some() => ("Delete pixels", Box::new(|b| PixelBuffer::new(b.width(), b.height()))),
         _ => return None,
     })

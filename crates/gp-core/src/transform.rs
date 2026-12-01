@@ -83,6 +83,22 @@ pub fn outline(b: &PixelBuffer, color: Rgba, diagonal: bool) -> PixelBuffer {
     out
 }
 
+/// Clears opaque pixels with no opaque neighbour (8-connected): specks left by generators or slips.
+pub fn remove_stray_pixels(b: &PixelBuffer) -> PixelBuffer {
+    let mut out = b.clone();
+    let (w, h) = (b.width() as i32, b.height() as i32);
+    let opaque = |x: i32, y: i32| b.get(x, y).is_some_and(|c| !c.is_transparent());
+    for y in 0..h {
+        for x in 0..w {
+            let alone = opaque(x, y) && !(-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).any(|(dx, dy)| (dx, dy) != (0, 0) && opaque(x + dx, y + dy));
+            if alone {
+                out.set(x, y, Rgba::TRANSPARENT);
+            }
+        }
+    }
+    out
+}
+
 pub fn replace_color(b: &PixelBuffer, from: Rgba, to: Rgba) -> PixelBuffer {
     let mut out = b.clone();
     let from = from.normalized();
@@ -143,6 +159,16 @@ mod tests {
     fn shift_wraps() {
         assert_eq!(shift(&dot(4, 4, 3, 3), 1, 1, true).get(0, 0), Some(Rgba::BLACK));
         assert!(shift(&dot(4, 4, 3, 3), 1, 1, false).is_empty());
+    }
+
+    #[test]
+    fn stray_pixels_removed_connected_kept() {
+        let mut b = dot(6, 6, 0, 0);
+        b.set(3, 3, Rgba::BLACK);
+        b.set(4, 4, Rgba::BLACK);
+        let out = remove_stray_pixels(&b);
+        assert_eq!(out.get(0, 0), Some(Rgba::TRANSPARENT));
+        assert_eq!(out.get(3, 3), Some(Rgba::BLACK), "diagonal neighbours count");
     }
 
     #[test]
