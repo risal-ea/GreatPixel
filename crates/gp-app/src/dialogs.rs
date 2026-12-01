@@ -4,6 +4,8 @@ use crate::{
     actions::{InBetweenParams, MAX_INBETWEENS, plan_inbetweens},
     panels,
     state::EditorState,
+    agents::Agents,
+    agents_panel,
     textures::{FULL_UV, centered_rect, integer_fit, upload},
     theme::{Appearance, ThemeKind},
 };
@@ -74,10 +76,10 @@ pub fn replace_color(ctx: &egui::Context, from: &mut Rgba, to: &mut Rgba) -> Cho
 }
 
 /// Returns (appearance changed, still open).
-pub fn settings(ctx: &egui::Context, a: &mut Appearance, show_grid: &mut bool) -> (bool, bool) {
+pub fn settings(ctx: &egui::Context, a: &mut Appearance, show_grid: &mut bool, agents: &mut Agents) -> (bool, bool) {
     let mut changed = false;
     let mut open = true;
-    egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+    egui::Window::new("Settings").open(&mut open).collapsible(false).default_width(620.0).show(ctx, |ui| {
         egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label("Theme");
             ui.horizontal(|ui| {
@@ -100,8 +102,11 @@ pub fn settings(ctx: &egui::Context, a: &mut Appearance, show_grid: &mut bool) -
             ui.checkbox(show_grid, "Show at 800% and above");
             ui.end_row();
         });
-        ui.add_space(6.0);
-        ui.label(RichText::new("AI providers and agent connections arrive in milestones 3–4.").weak().small());
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("Agents");
+        agents_panel::connect_section(ui, agents);
+        ui.label(RichText::new("Built-in chat with your own API key arrives in milestone 4.").weak().small());
     });
     (changed, open)
 }

@@ -1,6 +1,8 @@
 //! The drawing canvas: renders the composited frame and turns pointer input into document edits.
 
 use crate::{
+    agents::Overlay,
+    commands::Cmd,
     error::AppError,
     state::{EditorState, Tool},
     textures::{Checker, FULL_UV, centered_rect, upload},
@@ -32,12 +34,16 @@ struct TexKey {
     frame: usize,
     stroke_rev: u64,
     onion: Option<(u8, u8, u32)>,
+    /// Agent playback progress (edit id, pixels shown).
+    reveal: Option<(u64, usize)>,
 }
 
 #[derive(Default)]
 pub struct Canvas {
     tex: Option<TextureHandle>,
     tex_key: Option<TexKey>,
+    /// Agent edit preview awaiting approval, keyed by its id.
+    ghost: Option<(u64, TextureHandle)>,
     checker: Checker,
     stroke: Option<Stroke_>,
     preview_rev: u64,
@@ -48,6 +54,8 @@ pub struct Canvas {
 #[derive(Default)]
 pub struct CanvasOutput {
     pub error: Option<String>,
+    /// Accept/Reject clicked on the agent approval bar.
+    pub cmd: Option<Cmd>,
 }
 
 impl Canvas {
@@ -55,7 +63,7 @@ impl Canvas {
         self.stroke.is_some()
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, st: &mut EditorState, workspace_bg: Color32) -> CanvasOutput {
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, st: &mut EditorState, workspace_bg: Color32, overlay: &Overlay) -> CanvasOutput {
         let mut out = CanvasOutput::default();
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
@@ -85,10 +93,11 @@ impl Canvas {
 
         // ---- render ----
         self.checker.paint(ui.ctx(), &painter, sprite_rect);
-        self.update_texture(ui.ctx(), doc, st);
+        self.update_texture(ui.ctx(), doc, st, overlay);
         if let Some(tex) = &self.tex {
             painter.image(tex.id(), sprite_rect, FULL_UV, Color32::WHITE);
         }
+        out.cmd = self.agent_overlay(ui, &painter, rect, sprite_rect, st.view.zoom, overlay);
         if st.view.show_grid && st.view.zoom >= 8.0 {
             draw_grid(&painter, sprite_rect, st.view.zoom, w, h, rect);
         }
@@ -261,16 +270,17 @@ impl Canvas {
         Ok(())
     }
 
-    fn update_texture(&mut self, ctx: &egui::Context, doc: &Document, st: &EditorState) {
+    fn update_texture(&mut self, ctx: &egui::Context, doc: &Document, st: &EditorState, overlay: &Overlay) {
         let onion = (st.onion.enabled && !st.playback.playing).then_some((st.onion.before, st.onion.after, st.onion.opacity.to_bits()));
-        let key = TexKey { revision: doc.revision(), frame: st.active_frame, stroke_rev: self.preview_rev, onion };
+        let reveal = overlay.reveal.as_ref().map(|r| r.key);
+        let key = TexKey { revision: doc.revision(), frame: st.active_frame, stroke_rev: self.preview_rev, onion, reveal };
         if self.tex.is_some() && self.tex_key.as_ref() == Some(&key) {
             return;
         }
         let Ok(frame) = doc.frame_id(st.active_frame) else { return };
         let preview = self.stroke.as_ref().filter(|s| s.tool != Tool::Select).map(|s| (s.layer, render_stroke(s, st)));
         let current = gp_core::composite::composite_with(&doc.sprite, frame, preview.as_ref().map(|(l, b)| (*l, b)));
-        let img = match onion {
+        let mut img = match onion {
             Some((before, after, _)) => {
                 let mut under = gp_core::composite::onion_skin(&doc.sprite, st.active_frame, before as usize, after as usize, st.onion.opacity);
                 gp_core::composite::blend_onto(&mut under, &current, 1.0);
@@ -278,8 +288,57 @@ impl Canvas {
             }
             None => current,
         };
+        // Agent playback: pixels not replayed yet still show what was there before.
+        if let Some(r) = &overlay.reveal {
+            for &(x, y) in r.hidden {
+                img.set(x, y, r.before.get(x, y).unwrap_or_default());
+            }
+        }
         upload(ctx, "canvas", &img, &mut self.tex);
         self.tex_key = Some(key);
+    }
+}
+
+impl Canvas {
+    /// Agent cursor, approval ghost and the Accept/Reject bar. Returns the user's choice.
+    fn agent_overlay(&mut self, ui: &egui::Ui, painter: &egui::Painter, canvas: ERect, sprite: ERect, zoom: f32, overlay: &Overlay) -> Option<Cmd> {
+        if let Some(((x, y), color, name)) = overlay.cursor {
+            let c = sprite.min + vec2(x as f32 + 0.5, y as f32 + 0.5) * zoom;
+            painter.circle_stroke(c, (zoom * 0.5).max(3.0) + 2.0, Stroke::new(2.0, color));
+            let galley = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(12.0), Color32::BLACK);
+            let label = ERect::from_min_size(c + vec2(10.0, 8.0), galley.size() + vec2(8.0, 4.0));
+            painter.rect_filled(label, 4.0, color);
+            painter.galley(label.min + vec2(4.0, 2.0), galley, Color32::BLACK);
+        }
+        let ghost = overlay.ghost.as_ref()?;
+        if self.ghost.as_ref().is_none_or(|(id, _)| *id != ghost.id) {
+            let mut slot = None;
+            upload(ui.ctx(), "agent-ghost", ghost.image, &mut slot);
+            self.ghost = slot.map(|t| (ghost.id, t));
+        }
+        if let Some((_, tex)) = &self.ghost {
+            // Pulse the preview so it reads as "not applied yet".
+            let t = ui.input(|i| i.time) as f32;
+            let alpha = 140 + ((t * 4.0).sin() * 60.0) as i32;
+            painter.image(tex.id(), sprite, FULL_UV, Color32::from_white_alpha(alpha.clamp(60, 230) as u8));
+            painter.rect_stroke(sprite.expand(3.0), 2.0, Stroke::new(2.0, ghost.color), egui::StrokeKind::Outside);
+            ui.ctx().request_repaint();
+        }
+        let mut choice = None;
+        egui::Area::new(egui::Id::unique("approval-bar")).fixed_pos(canvas.center_bottom() - vec2(180.0, 56.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(ghost.color, &ghost.label);
+                    if ui.button("Accept  (Enter)").clicked() {
+                        choice = Some(Cmd::AcceptAgentEdit);
+                    }
+                    if ui.button("Reject  (Esc)").clicked() {
+                        choice = Some(Cmd::RejectAgentEdit);
+                    }
+                });
+            });
+        });
+        choice
     }
 }
 

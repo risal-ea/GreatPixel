@@ -147,6 +147,8 @@ pub struct EditorState {
     pub active_tag: Option<String>,
     pub onion: Onion,
     pub playback: Playback,
+    /// Frame an agent is working on, with its color (timeline highlight).
+    pub agent_marker: Option<(usize, [u8; 3])>,
     pub view: View,
     /// Pixel under the pointer, for the status bar.
     pub hover_px: Option<(i32, i32)>,
@@ -167,6 +169,7 @@ impl EditorState {
             active_tag: None,
             onion: Onion::default(),
             playback: Playback { looping: true, ..Default::default() },
+            agent_marker: None,
             view: View::default(),
             hover_px: None,
             status: None,

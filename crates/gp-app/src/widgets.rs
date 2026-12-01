@@ -46,3 +46,9 @@ pub fn tag_picker(ui: &mut egui::Ui, id_salt: &str, doc: &Document, st: &mut Edi
         }
     });
 }
+
+/// A small filled status dot (drawn, not a font glyph — egui's fonts lack "●").
+pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}

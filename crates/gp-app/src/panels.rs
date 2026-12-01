@@ -266,7 +266,8 @@ pub fn layers_panel(
     });
 }
 
-pub fn history_panel(ui: &mut egui::Ui, doc: &Document) {
+/// Undo history, labelled with who made each change (`agent_name` resolves agent session ids).
+pub fn history_panel(ui: &mut egui::Ui, doc: &Document, agent_name: &dyn Fn(u32) -> String) {
     egui::ScrollArea::vertical().id_salt("history").stick_to_bottom(true).show(ui, |ui| {
         let entries = doc.history.entries();
         if entries.is_empty() {
@@ -275,7 +276,7 @@ pub fn history_panel(ui: &mut egui::Ui, doc: &Document) {
         for e in entries {
             let who = match e.owner {
                 Owner::User => "You".to_owned(),
-                Owner::Agent(id) => format!("Agent {id}"),
+                Owner::Agent(id) => agent_name(id),
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(who).small().weak());

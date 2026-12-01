@@ -2,6 +2,8 @@
 
 use crate::{
     actions,
+    agents::{AgentSettings, Agents},
+    agents_panel::{self, PanelAction},
     canvas::Canvas,
     commands::{Cmd, fuzzy_score},
     dialogs::{self, Choice, Discard},
@@ -14,7 +16,7 @@ use crate::{
     state::{EditorState, Onion, Tool, ToolOptions},
     theme::{Appearance, ThemeKind},
     timeline::Timeline,
-    widgets::{menu_item, menu_items},
+    widgets::{menu_item, menu_items, status_dot},
 };
 use egui::{Key, Modifiers, RichText};
 use egui_dock::{DockArea, DockState};
@@ -25,6 +27,7 @@ const KEY_APPEARANCE: &str = "appearance";
 const KEY_TOOL_OPTIONS: &str = "tool_options";
 const KEY_ONION: &str = "onion";
 const KEY_WORKSPACE: &str = "workspace";
+const KEY_AGENTS: &str = "agents";
 const STATUS_SECONDS: f64 = 4.0;
 /// Longest frame step fed to playback, so a stall doesn't skip many frames at once.
 const MAX_TICK_SECONDS: f32 = 0.1;
@@ -53,6 +56,13 @@ struct CommandPalette {
     selected: usize,
 }
 
+/// Command-line options.
+pub struct Launch {
+    pub open_path: Option<PathBuf>,
+    /// Start the agent server even if it is off in settings.
+    pub agents: bool,
+}
+
 pub struct App {
     doc: Document,
     path: Option<PathBuf>,
@@ -60,6 +70,7 @@ pub struct App {
     canvas: Canvas,
     timeline: Timeline,
     preview: Preview,
+    agents: Agents,
     workspace: Workspace,
     /// One layout per workspace, indexed like `Workspace::ALL`.
     docks: [DockState<Tab>; 2],
@@ -73,7 +84,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, open_path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
         let appearance: Appearance = load(cc, KEY_APPEARANCE).unwrap_or_default();
         appearance.apply(&cc.egui_ctx);
         let doc = Document::new(32, 32);
@@ -87,6 +98,13 @@ impl App {
             docks,
             timeline: Timeline::default(),
             preview: Preview::default(),
+            agents: Agents::new(&cc.egui_ctx, {
+                let mut s = load::<AgentSettings>(cc, KEY_AGENTS).unwrap_or_default();
+                if launch.agents {
+                    (s.ai_enabled, s.server_enabled) = (true, true);
+                }
+                s
+            }),
             doc,
             path: None,
             st,
@@ -98,7 +116,7 @@ impl App {
             allow_close: false,
             last_title: String::new(),
         };
-        if let Some(p) = open_path {
+        if let Some(p) = launch.open_path {
             let r = app.open_file(&p);
             app.report(&cc.egui_ctx, r);
         }
@@ -108,9 +126,13 @@ impl App {
     // ---------- command routing ----------
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
-        let outcome = match actions::apply(cmd, &mut self.doc, &mut self.st) {
+        let now = ctx.input(|i| i.time);
+        let outcome = match self.agents.run(cmd, &mut self.doc, now) {
             Some(o) => o,
-            None => self.run_app_cmd(ctx, cmd),
+            None => match actions::apply(cmd, &mut self.doc, &mut self.st) {
+                Some(o) => o,
+                None => self.run_app_cmd(ctx, cmd),
+            },
         };
         self.report(ctx, outcome);
     }
@@ -136,6 +158,12 @@ impl App {
             Cmd::ReplaceColor => self.show(Dialog::ReplaceColor { from: self.st.fg, to: self.st.bg }),
             Cmd::Settings => self.show(Dialog::Settings),
             Cmd::InBetween => self.show(Dialog::InBetween(Box::new(dialogs::InBetween::new(&self.doc, &self.st)))),
+            Cmd::RenameLayer => {
+                let name = self.doc.layer(self.st.active_layer)?.name.clone();
+                self.renaming = Some((self.st.active_layer, name));
+                self.show_tab(Tab::Layers)
+            }
+            Cmd::ShowAgents => self.show_tab(Tab::Agents),
             Cmd::WorkspaceDraw => self.set_workspace(Workspace::Draw),
             Cmd::WorkspaceAnimate => self.set_workspace(Workspace::Animate),
             Cmd::CommandPalette => {
@@ -222,6 +250,18 @@ impl App {
         Ok(None)
     }
 
+    /// Brings a tab to the front, re-adding it if the user closed it.
+    fn show_tab(&mut self, tab: Tab) -> Outcome {
+        let dock = self.dock_mut();
+        match dock.find_tab(&tab) {
+            Some(path) => {
+                let _ = dock.set_active_tab(path);
+            }
+            None => dock.push_to_focused_leaf(tab),
+        }
+        Ok(None)
+    }
+
     fn dock_mut(&mut self) -> &mut DockState<Tab> {
         &mut self.docks[self.workspace as usize]
     }
@@ -238,6 +278,16 @@ impl App {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
+        // A pending agent edit owns Enter/Esc until it's decided.
+        if self.agents.engine.approval().is_some() {
+            ctx.input_mut(|i| {
+                for (key, c) in [(Key::Enter, Cmd::AcceptAgentEdit), (Key::Escape, Cmd::RejectAgentEdit)] {
+                    if i.consume_key(Modifiers::NONE, key) {
+                        cmds.push(c);
+                    }
+                }
+            });
+        }
         ctx.input_mut(|i| {
             for &(c, s) in shortcut_table() {
                 if !(typing && c.is_bare_key()) && i.consume_shortcut(&s) {
@@ -301,6 +351,13 @@ impl App {
                 menu_items(ui, &[Cmd::BrushBigger, Cmd::BrushSmaller, Cmd::TogglePixelPerfect, Cmd::ToggleMirrorX, Cmd::ToggleMirrorY, Cmd::SwapColors], cmds);
             });
             ui.menu_button("Palette", |ui| menu_items(ui, &panels::PALETTE_CMDS, cmds));
+            if self.agents.settings.ai_enabled {
+                ui.menu_button("Agents", |ui| {
+                    menu_items(ui, &[Cmd::ShowAgents, Cmd::ToggleAgentServer, Cmd::PauseAllAgents, Cmd::ResumeAllAgents], cmds);
+                    ui.separator();
+                    menu_items(ui, &[Cmd::Settings], cmds);
+                });
+            }
             ui.menu_button("View", |ui| {
                 menu_items(ui, &[Cmd::ZoomIn, Cmd::ZoomOut, Cmd::ZoomFit, Cmd::Zoom100, Cmd::ToggleGrid, Cmd::ToggleTheme], cmds);
                 ui.separator();
@@ -324,6 +381,7 @@ impl App {
                     cmds.push(Cmd::CommandPalette);
                 }
                 ui.separator();
+                self.agent_indicator(ui, cmds);
                 for (w, c) in Workspace::ALL.iter().rev().zip([Cmd::WorkspaceAnimate, Cmd::WorkspaceDraw]) {
                     if ui.selectable_label(self.workspace == *w, w.name()).on_hover_text(c.shortcut_text(ui.ctx())).clicked() {
                         cmds.push(c);
@@ -331,6 +389,26 @@ impl App {
                 }
             });
         });
+    }
+
+    /// `● MCP 2 ⏸`: server state and connected agents; click opens the Agents panel.
+    fn agent_indicator(&self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
+        if !self.agents.settings.ai_enabled {
+            return;
+        }
+        let n = self.agents.engine.connected_count();
+        if n > 0 && self.icons.button(ui, Icon::Pause, "Pause all agents (⌘⇧P)").clicked() {
+            cmds.push(Cmd::PauseAllAgents);
+        }
+        let on = self.agents.server_running();
+        let dot = if on { egui::Color32::from_rgb(0, 158, 115) } else { ui.visuals().weak_text_color() };
+        let tip = if on { format!("Agent server on · {n} connected · click for the Agents panel") } else { "Agent server off · click for the Agents panel".into() };
+        // Right-to-left layout: the label comes first so the dot sits to its left.
+        if ui.add(egui::Button::new(RichText::new(format!("MCP {n}")).color(dot)).frame(false)).on_hover_text(tip).clicked() {
+            cmds.push(Cmd::ShowAgents);
+        }
+        status_dot(ui, dot);
+        ui.separator();
     }
 
     fn command_palette(&mut self, ctx: &egui::Context, cmds: &mut Vec<Cmd>) {
@@ -411,7 +489,7 @@ impl App {
                 Choice::Pending => Ok(None),
             },
             Dialog::Settings => {
-                let (changed, open) = dialogs::settings(ctx, &mut self.appearance, &mut self.st.view.show_grid);
+                let (changed, open) = dialogs::settings(ctx, &mut self.appearance, &mut self.st.view.show_grid, &mut self.agents);
                 if changed {
                     self.apply_appearance(ctx);
                 }
@@ -463,8 +541,10 @@ impl eframe::App for App {
             self.st.status = None;
         }
         self.update_title(&ctx);
-        let dt = ctx.input(|i| i.stable_dt).min(MAX_TICK_SECONDS);
-        if self.st.tick(&self.doc, dt) {
+        let (dt, now) = ctx.input(|i| (i.stable_dt.min(MAX_TICK_SECONDS), i.time));
+        let playing = self.st.tick(&self.doc, dt);
+        let agents_busy = self.agents.update(&mut self.doc, &mut self.st, now);
+        if playing || agents_busy {
             ctx.request_repaint();
         }
 
@@ -484,6 +564,8 @@ impl eframe::App for App {
             canvas: &mut self.canvas,
             timeline: &mut self.timeline,
             preview: &mut self.preview,
+            agents: &mut self.agents,
+            agent_action: None,
             cmds: &mut cmds,
             icons: &self.icons,
             renaming: &mut self.renaming,
@@ -497,8 +579,18 @@ impl eframe::App for App {
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
         });
-        if let Some(e) = viewer.error.take() {
+        let (error, agent_action) = (viewer.error.take(), viewer.agent_action.take());
+        if let Some(e) = error {
             self.report(&ctx, Ok(Some(e)));
+        }
+        match agent_action {
+            Some(PanelAction::OpenConnectSettings) => self.dialog = Dialog::Settings,
+            Some(a) => {
+                let r = agents_panel::apply(&a, &mut self.agents, &mut self.doc);
+                self.st.clamp_to(&self.doc);
+                self.report(&ctx, r);
+            }
+            None => {}
         }
 
         self.command_palette(&ctx, &mut cmds);
@@ -513,6 +605,7 @@ impl eframe::App for App {
         eframe::set_value(storage, KEY_TOOL_OPTIONS, &self.st.options);
         eframe::set_value(storage, KEY_ONION, &self.st.onion);
         eframe::set_value(storage, KEY_WORKSPACE, &self.workspace);
+        eframe::set_value(storage, KEY_AGENTS, &self.agents.settings);
         for (w, dock) in Workspace::ALL.iter().zip(&self.docks) {
             eframe::set_value(storage, w.storage_key(), dock);
         }

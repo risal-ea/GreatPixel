@@ -138,6 +138,10 @@ impl Timeline {
                 }
             }
         }
+        if let Some((f, c)) = st.agent_marker.filter(|(f, _)| *f < n) {
+            let col = Rect::from_min_max(cell(1, f).min, cell(rows - 1, f).max);
+            p.rect_stroke(col.shrink(1.0), 3.0, Stroke::new(2.0, Color32::from_rgb(c[0], c[1], c[2])), egui::StrokeKind::Inside);
+        }
         if let Some(r) = layers.iter().position(|l| l.0 == st.active_layer) {
             p.rect_stroke(cell(HEADER_ROWS + r, st.active_frame).shrink(1.0), 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         }

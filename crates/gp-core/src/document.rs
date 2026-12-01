@@ -20,6 +20,15 @@ pub enum EditError {
 
 pub type EditResult<T> = Result<T, EditError>;
 
+/// What [`Document::revert_owner`] could undo.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RevertReport {
+    pub pixels: usize,
+    pub structural: usize,
+    /// Structural changes kept because someone else changed the structure afterwards.
+    pub skipped: usize,
+}
+
 /// A sprite plus its undo history. Every mutation goes through here so it is undoable
 /// and attributed to an [`Owner`].
 #[derive(Debug)]
@@ -430,6 +439,58 @@ impl Document {
         })
     }
 
+    // ---------- owner-scoped undo ----------
+
+    /// Undoes everything `target` did (e.g. one agent session) as a single new history entry by `by`,
+    /// without discarding later edits by others: a pixel is restored only if it still holds what
+    /// `target` wrote, and a structural change is restored only if nobody changed the structure since.
+    pub fn revert_owner(&mut self, target: Owner, by: Owner, label: &str) -> RevertReport {
+        let entries: Vec<Entry> = self.history.entries().to_vec();
+        let mut report = RevertReport::default();
+        // Once a structural change must stay, older snapshots can't be restored without undoing it.
+        let mut structure_pinned = false;
+        // Pixel blocks others edited later; a structural change that created them must stay.
+        let mut touched_by_others = std::collections::HashSet::new();
+        self.history.begin(by, label);
+        for (mine, change) in entries.iter().rev().flat_map(|e| e.changes.iter().rev().map(move |c| (e.owner == target, c))) {
+            match (mine, change) {
+                (false, Change::Structure { .. }) => structure_pinned = true,
+                (false, Change::Pixels(p)) => {
+                    touched_by_others.insert(p.data);
+                }
+                (true, Change::Structure { before, after }) => {
+                    let created_and_touched =
+                        after.cels.iter().any(|c| touched_by_others.contains(&c.data) && !before.cels.iter().any(|b| b.data == c.data));
+                    if structure_pinned || created_and_touched {
+                        structure_pinned = true;
+                        report.skipped += 1;
+                        continue;
+                    }
+                    let current = self.sprite.structure.clone();
+                    self.sprite.structure = with_visibility_of(before, &current);
+                    let after = Box::new(self.sprite.structure.clone());
+                    self.history.record(by, label, Change::Structure { before: Box::new(current), after });
+                    report.structural += 1;
+                }
+                (true, Change::Pixels(p)) => {
+                    let Some(buf) = self.sprite.cel_data.get_mut(&p.data) else { continue };
+                    let current = buf.copy_rect(p.rect);
+                    let restored: Vec<Rgba> =
+                        current.iter().zip(&p.after).zip(&p.before).map(|((&c, &a), &b)| if c == a { b } else { c }).collect();
+                    let n = current.iter().zip(&restored).filter(|(a, b)| a != b).count();
+                    if n > 0 {
+                        buf.write_rect(p.rect, &restored);
+                        self.history.record(by, label, Change::Pixels(PixelPatch { data: p.data, rect: p.rect, before: current, after: restored }));
+                        report.pixels += n;
+                    }
+                }
+            }
+        }
+        self.history.commit();
+        self.touch();
+        report
+    }
+
     // ---------- undo / redo ----------
 
     pub fn undo(&mut self) -> Option<String> {
@@ -459,18 +520,24 @@ impl Document {
                     }
                 }
                 Change::Structure { before, after } => {
-                    let mut next = if forward { (**after).clone() } else { (**before).clone() };
-                    for l in &mut next.layers {
-                        if let Some(cur) = self.sprite.structure.layer(l.id) {
-                            l.visible = cur.visible;
-                        }
-                    }
-                    self.sprite.structure = next;
+                    let next = if forward { after } else { before };
+                    self.sprite.structure = with_visibility_of(next, &self.sprite.structure);
                 }
             }
         }
         self.touch();
     }
+}
+
+/// `next`, but with layer visibility taken from `current` (visibility is a view setting, not undoable).
+fn with_visibility_of(next: &Structure, current: &Structure) -> Structure {
+    let mut s = next.clone();
+    for l in &mut s.layers {
+        if let Some(cur) = current.layer(l.id) {
+            l.visible = cur.visible;
+        }
+    }
+    s
 }
 
 #[cfg(test)]
@@ -567,6 +634,36 @@ mod tests {
         assert_eq!(d.structure().tags[0].to, 0);
         d.update_tag(Owner::User, "a", |t| t.direction = TagDirection::PingPong).unwrap();
         assert_eq!(d.structure().tags[0].direction, TagDirection::PingPong);
+    }
+
+    #[test]
+    fn revert_owner_keeps_other_peoples_later_edits() {
+        let (mut d, l, f) = doc();
+        let agent = Owner::Agent(7);
+        d.paint(agent, l, f, &[(0, 0), (1, 0)], Rgba::BLACK).unwrap();
+        d.paint(Owner::User, l, f, &[(1, 0), (2, 0)], Rgba::WHITE).unwrap();
+        let frame2 = d.add_frame(agent, 0, false).unwrap();
+        let r = d.revert_owner(agent, Owner::User, "Undo agent");
+        let b = d.sprite.cel_buffer(l, f).unwrap();
+        assert_eq!(b.get(0, 0), Some(Rgba::TRANSPARENT), "agent pixel reverted");
+        assert_eq!(b.get(1, 0), Some(Rgba::WHITE), "user overwrote it later: kept");
+        assert_eq!(b.get(2, 0), Some(Rgba::WHITE));
+        assert!(d.structure().frame_index(frame2).is_none(), "agent's frame removed");
+        // The cel the agent created stays (the user painted into it); the agent's frame goes.
+        assert_eq!((r.pixels, r.structural, r.skipped), (1, 1, 1));
+        d.undo();
+        assert!(d.structure().frame_index(frame2).is_some(), "the revert itself is one undoable step");
+    }
+
+    #[test]
+    fn revert_owner_skips_structure_changed_by_others_later() {
+        let (mut d, _, _) = doc();
+        let agent = Owner::Agent(1);
+        let a = d.add_layer(agent, "agent layer", None).unwrap();
+        let u = d.add_layer(Owner::User, "user layer", None).unwrap();
+        let r = d.revert_owner(agent, Owner::User, "Undo agent");
+        assert_eq!(r.skipped, 1);
+        assert!(d.layer(a).is_ok() && d.layer(u).is_ok());
     }
 
     #[test]
