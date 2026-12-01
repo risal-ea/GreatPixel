@@ -204,9 +204,7 @@ pub fn layers_panel(
             (Cmd::LayerUp, Icon::Up),
             (Cmd::LayerDown, Icon::Down),
         ] {
-            if icons.button(ui, icon, &c.label()).clicked() {
-                cmds.push(c);
-            }
+            icons.cmd_button(ui, icon, c, cmds);
         }
     });
     if let Ok(layer) = doc.layer(st.active_layer) {

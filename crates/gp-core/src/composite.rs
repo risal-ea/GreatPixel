@@ -6,20 +6,49 @@ use crate::{
 
 /// Composites visible layers of one frame, bottom to top.
 pub fn composite_frame(sprite: &Sprite, frame: FrameId) -> PixelBuffer {
-    composite_with(sprite, frame, None)
+    composite_by(sprite, |layer| sprite.cel_buffer(layer, frame))
 }
 
 /// Like [`composite_frame`], but `replace` stands in for one layer's cel (used for live stroke previews).
 pub fn composite_with(sprite: &Sprite, frame: FrameId, replace: Option<(LayerId, &PixelBuffer)>) -> PixelBuffer {
+    composite_by(sprite, |layer| match replace {
+        Some((id, b)) if id == layer => Some(b),
+        _ => sprite.cel_buffer(layer, frame),
+    })
+}
+
+/// Composites cels that are not (yet) in the sprite, e.g. planned in-between frames.
+pub fn composite_cels(sprite: &Sprite, cels: &[(LayerId, PixelBuffer)]) -> PixelBuffer {
+    composite_by(sprite, |layer| cels.iter().find(|(id, _)| *id == layer).map(|(_, b)| b))
+}
+
+/// The single compositing loop: visible layers bottom to top, each cel supplied by `cel`.
+pub fn composite_by<'a>(sprite: &Sprite, cel: impl Fn(LayerId) -> Option<&'a PixelBuffer>) -> PixelBuffer {
     let mut out = PixelBuffer::new(sprite.width(), sprite.height());
     for layer in sprite.structure.layers.iter().filter(|l| l.visible) {
-        let buf = match replace {
-            Some((id, b)) if id == layer.id => Some(b),
-            _ => sprite.cel_buffer(layer.id, frame),
-        };
-        if let Some(b) = buf {
+        if let Some(b) = cel(layer.id) {
             blend_onto(&mut out, b, layer.opacity);
         }
+    }
+    out
+}
+
+/// Tint for frames before the current one in onion skinning.
+pub const ONION_BEFORE: Rgba = Rgba::rgb(230, 120, 30);
+/// Tint for frames after the current one.
+pub const ONION_AFTER: Rgba = Rgba::rgb(40, 130, 230);
+
+/// Tinted ghosts of neighbouring frames (farther frames fade), to draw under the current frame.
+pub fn onion_skin(sprite: &Sprite, frame_index: usize, before: usize, after: usize, opacity: f32) -> PixelBuffer {
+    let frames = &sprite.structure.frames;
+    let mut out = PixelBuffer::new(sprite.width(), sprite.height());
+    let ghosts = (1..=before)
+        .rev()
+        .filter_map(|k| frame_index.checked_sub(k).map(|i| (i, k, ONION_BEFORE)))
+        .chain((1..=after).rev().map(|k| (frame_index + k, k, ONION_AFTER)).filter(|(i, ..)| *i < frames.len()));
+    for (i, k, color) in ghosts {
+        let ghost = tint(&composite_frame(sprite, frames[i].id), color, 1.0);
+        blend_onto(&mut out, &ghost, opacity / k as f32);
     }
     out
 }
@@ -60,4 +89,37 @@ pub fn composite_pixel(sprite: &Sprite, frame: FrameId, x: i32, y: i32) -> Optio
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Document, Owner};
+
+    #[test]
+    fn onion_skin_shows_neighbours_only() {
+        let mut d = Document::new(4, 1);
+        let l = d.structure().layers[0].id;
+        for i in 0..3 {
+            if i > 0 {
+                d.add_frame(Owner::User, i - 1, false).unwrap();
+            }
+            let f = d.frame_id(i).unwrap();
+            d.paint(Owner::User, l, f, &[(i as i32, 0)], Rgba::BLACK).unwrap();
+        }
+        let o = onion_skin(&d.sprite, 1, 1, 1, 0.5);
+        assert!(o.get(0, 0).unwrap().a > 0, "previous frame ghost");
+        assert!(o.get(2, 0).unwrap().a > 0, "next frame ghost");
+        assert_eq!(o.get(1, 0).unwrap().a, 0, "current frame not ghosted");
+        assert!(onion_skin(&d.sprite, 0, 1, 0, 0.5).is_empty(), "nothing before the first frame");
+    }
+
+    #[test]
+    fn composite_cels_respects_layer_order() {
+        let mut d = Document::new(1, 1);
+        let bottom = d.structure().layers[0].id;
+        let top = d.add_layer(Owner::User, "top", None).unwrap();
+        let cels = vec![(top, PixelBuffer::filled(1, 1, Rgba::WHITE)), (bottom, PixelBuffer::filled(1, 1, Rgba::BLACK))];
+        assert_eq!(composite_cels(&d.sprite, &cels).get(0, 0), Some(Rgba::WHITE));
+    }
 }

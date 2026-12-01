@@ -110,6 +110,29 @@ impl View {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Onion {
+    pub enabled: bool,
+    pub before: u8,
+    pub after: u8,
+    /// Opacity of the nearest onion frame; farther frames fade out.
+    pub opacity: f32,
+}
+
+impl Default for Onion {
+    fn default() -> Self {
+        Self { enabled: false, before: 1, after: 1, opacity: 0.35 }
+    }
+}
+
+#[derive(Default)]
+pub struct Playback {
+    pub playing: bool,
+    pub looping: bool,
+    pub player: gp_core::anim::Player,
+}
+
 pub struct EditorState {
     pub tool: Tool,
     pub options: ToolOptions,
@@ -118,6 +141,12 @@ pub struct EditorState {
     pub active_layer: LayerId,
     pub active_frame: usize,
     pub selection: Option<Rect>,
+    /// Inclusive frame range picked in the timeline (Shift+click), used by tags and in-betweening.
+    pub frame_range: Option<(usize, usize)>,
+    /// Name of the tag that playback and the preview loop over (`None` = all frames).
+    pub active_tag: Option<String>,
+    pub onion: Onion,
+    pub playback: Playback,
     pub view: View,
     /// Pixel under the pointer, for the status bar.
     pub hover_px: Option<(i32, i32)>,
@@ -134,6 +163,10 @@ impl EditorState {
             active_layer,
             active_frame: 0,
             selection: None,
+            frame_range: None,
+            active_tag: None,
+            onion: Onion::default(),
+            playback: Playback { looping: true, ..Default::default() },
             view: View::default(),
             hover_px: None,
             status: None,
@@ -160,18 +193,67 @@ impl EditorState {
             Cmd::TogglePixelPerfect => toggle(&mut o.pixel_perfect),
             Cmd::BrushBigger => o.brush_size = (o.brush_size + 1).min(MAX_BRUSH),
             Cmd::BrushSmaller => o.brush_size = o.brush_size.saturating_sub(1).max(1),
+            Cmd::ToggleOnion => toggle(&mut self.onion.enabled),
+            Cmd::ToggleLoop => toggle(&mut self.playback.looping),
             _ => return false,
         }
         true
     }
 
-    /// Keeps the active layer/frame valid after undo or deletions.
+    /// Keeps the active layer/frame/range/tag valid after undo or deletions.
     pub fn clamp_to(&mut self, doc: &Document) {
         let s = doc.structure();
         if s.layer(self.active_layer).is_none() {
             self.active_layer = s.layers.last().expect("a sprite always has a layer").id;
         }
-        self.active_frame = self.active_frame.min(s.frames.len() - 1);
+        let last = s.frames.len() - 1;
+        self.active_frame = self.active_frame.min(last);
+        self.frame_range = self.frame_range.filter(|&(_, b)| b <= last);
+        if self.active_tag.as_ref().is_some_and(|n| !s.tags.iter().any(|t| &t.name == n)) {
+            self.active_tag = None;
+        }
+    }
+
+    /// Frames the play button and preview loop over: the active tag, else every frame.
+    pub fn play_sequence(&self, doc: &Document) -> Vec<usize> {
+        let s = doc.structure();
+        let tag = self.active_tag.as_ref().and_then(|n| s.tags.iter().find(|t| &t.name == n));
+        gp_core::anim::sequence(tag, s.frames.len())
+    }
+
+    /// The selected frame range, or just the active frame.
+    pub fn range_or_active(&self) -> (usize, usize) {
+        self.frame_range.unwrap_or((self.active_frame, self.active_frame))
+    }
+
+    pub fn set_frame(&mut self, index: usize) {
+        self.active_frame = index;
+        self.frame_range = None;
+    }
+
+    /// Starts playback from the active frame (or the sequence start if it is outside the tag).
+    pub fn toggle_play(&mut self, doc: &Document) {
+        let seq = self.play_sequence(doc);
+        let pb = &mut self.playback;
+        pb.playing = !pb.playing;
+        if pb.playing {
+            pb.player = gp_core::anim::Player::default();
+            pb.player.seek(self.active_frame, &seq);
+        }
+    }
+
+    /// Advances playback by `dt` seconds; returns true while playing (caller keeps repainting).
+    pub fn tick(&mut self, doc: &Document, dt: f32) -> bool {
+        if !self.playback.playing {
+            return false;
+        }
+        let seq = self.play_sequence(doc);
+        let pb = &mut self.playback;
+        pb.playing = pb.player.advance(dt as f64 * 1000.0, &seq, &doc.structure().frames, pb.looping);
+        if let Some(f) = pb.player.current(&seq) {
+            self.active_frame = f;
+        }
+        pb.playing
     }
 
     /// Resets per-document state when a new document is loaded.

@@ -1416,6 +1416,7 @@ dependencies = [
  "egui",
  "egui_dock",
  "gp-core",
+ "gp-inbetween",
  "image",
  "rfd",
  "serde",
@@ -1433,6 +1434,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "gp-inbetween"
+version = "0.1.0"
+dependencies = [
+ "gp-core",
 ]
 
 [[package]]

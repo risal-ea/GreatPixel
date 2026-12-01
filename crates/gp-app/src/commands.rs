@@ -49,6 +49,24 @@ pub enum Cmd {
     ResetPalette,
     LoadPalette,
     SavePalette,
+    NewFrame,
+    DuplicateFrame,
+    DeleteFrame,
+    PrevFrame,
+    NextFrame,
+    FirstFrame,
+    LastFrame,
+    MoveFrameLeft,
+    MoveFrameRight,
+    PlayPause,
+    ToggleLoop,
+    ToggleOnion,
+    LinkCelToPrevious,
+    ClearCel,
+    NewTag,
+    InBetween,
+    WorkspaceDraw,
+    WorkspaceAnimate,
     CommandPalette,
     Settings,
     ToggleTheme,
@@ -62,7 +80,9 @@ impl Cmd {
             SwapColors, ZoomIn, ZoomOut, ZoomFit, Zoom100, ToggleGrid, ToggleMirrorX, ToggleMirrorY, TogglePixelPerfect,
             BrushBigger, BrushSmaller, AddLayer, DuplicateLayer, DeleteLayer, LayerUp, LayerDown, FlipH, FlipV, Rotate90Cw,
             Rotate90Ccw, Rotate180, ShiftLeft, ShiftRight, ShiftUp, ShiftDown, Outline, ReplaceColor, AddFgToPalette,
-            ResetPalette, LoadPalette, SavePalette, CommandPalette, Settings, ToggleTheme,
+            ResetPalette, LoadPalette, SavePalette, NewFrame, DuplicateFrame, DeleteFrame, PrevFrame, NextFrame, FirstFrame,
+            LastFrame, MoveFrameLeft, MoveFrameRight, PlayPause, ToggleLoop, ToggleOnion, LinkCelToPrevious, ClearCel, NewTag,
+            InBetween, WorkspaceDraw, WorkspaceAnimate, CommandPalette, Settings, ToggleTheme,
         ];
         v.extend(crate::state::Tool::ALL.iter().map(|&t| Cmd::Tool(t)));
         v
@@ -114,6 +134,24 @@ impl Cmd {
             ResetPalette => "Reset to Default Palette".into(),
             LoadPalette => "Load Palette…".into(),
             SavePalette => "Save Palette…".into(),
+            NewFrame => "New Empty Frame".into(),
+            DuplicateFrame => "Duplicate Frame".into(),
+            DeleteFrame => "Delete Frame".into(),
+            PrevFrame => "Previous Frame".into(),
+            NextFrame => "Next Frame".into(),
+            FirstFrame => "First Frame".into(),
+            LastFrame => "Last Frame".into(),
+            MoveFrameLeft => "Move Frame Left".into(),
+            MoveFrameRight => "Move Frame Right".into(),
+            PlayPause => "Play / Pause".into(),
+            ToggleLoop => "Toggle Loop Playback".into(),
+            ToggleOnion => "Toggle Onion Skin".into(),
+            LinkCelToPrevious => "Link Cel to Previous Frame".into(),
+            ClearCel => "Clear Cel".into(),
+            NewTag => "New Tag from Selected Frames".into(),
+            InBetween => "In-between…".into(),
+            WorkspaceDraw => "Workspace: Draw".into(),
+            WorkspaceAnimate => "Workspace: Animate".into(),
             CommandPalette => "Command Palette…".into(),
             Settings => "Settings…".into(),
             ToggleTheme => "Toggle Dark/Light Theme".into(),
@@ -148,15 +186,26 @@ impl Cmd {
             AddLayer => sc(cmd_shift, Key::N),
             FlipH => sc(Modifiers::SHIFT, Key::H),
             FlipV => sc(Modifiers::SHIFT, Key::V),
+            NewFrame => sc(Modifiers::ALT, Key::N),
+            DuplicateFrame => sc(Modifiers::ALT, Key::D),
+            PrevFrame => sc(none, Key::Comma),
+            NextFrame => sc(none, Key::Period),
+            FirstFrame => sc(none, Key::Home),
+            LastFrame => sc(none, Key::End),
+            PlayPause => sc(none, Key::Enter),
+            ToggleOnion => sc(Modifiers::SHIFT, Key::O),
+            InBetween => sc(cmd_shift, Key::I),
+            WorkspaceDraw => sc(cmd, Key::Num1),
+            WorkspaceAnimate => sc(cmd, Key::Num2),
             CommandPalette => sc(cmd, Key::K),
             Settings => sc(cmd, Key::Comma),
             _ => None,
         }
     }
 
-    /// Shortcuts without modifiers must not fire while typing in a text field.
+    /// Shortcuts without Cmd/Ctrl would type characters, so they must not fire inside text fields.
     pub fn is_bare_key(self) -> bool {
-        self.shortcut().is_some_and(|s| s.modifiers.is_none() || s.modifiers == Modifiers::SHIFT)
+        self.shortcut().is_some_and(|s| !s.modifiers.command && !s.modifiers.ctrl)
     }
 
     pub fn shortcut_text(self, ctx: &egui::Context) -> String {

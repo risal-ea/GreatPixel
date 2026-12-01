@@ -4,13 +4,18 @@ mod actions;
 mod app;
 mod canvas;
 mod commands;
+mod dialogs;
 mod dock;
 mod error;
 mod files;
 mod icons;
 mod panels;
+mod preview;
 mod state;
+mod textures;
 mod theme;
+mod timeline;
+mod widgets;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

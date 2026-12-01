@@ -1,6 +1,7 @@
 //! GreatPixel core: document model, pixel operations, undo history and file IO.
 //! No GUI and no async — everything here is deterministic and unit-tested.
 
+pub mod anim;
 pub mod buffer;
 pub mod color;
 pub mod composite;

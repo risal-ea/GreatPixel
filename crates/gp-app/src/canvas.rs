@@ -1,7 +1,11 @@
 //! The drawing canvas: renders the composited frame and turns pointer input into document edits.
 
-use crate::{error::AppError, state::{EditorState, Tool}};
-use egui::{Color32, Pos2, Rect as ERect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
+use crate::{
+    error::AppError,
+    state::{EditorState, Tool},
+    textures::{Checker, FULL_UV, centered_rect, upload},
+};
+use egui::{Color32, Pos2, Rect as ERect, Sense, Stroke, TextureHandle, Vec2, vec2};
 use gp_core::{
     Document, EditError, FrameId, LayerId, Owner, PixelBuffer, Rect, Rgba,
     raster::{self, Pt},
@@ -21,19 +25,23 @@ struct Stroke_ {
     sel: Option<Rect>,
 }
 
+/// Everything the canvas texture depends on; the texture is rebuilt only when this changes.
+#[derive(Clone, PartialEq)]
+struct TexKey {
+    revision: u64,
+    frame: usize,
+    stroke_rev: u64,
+    onion: Option<(u8, u8, u32)>,
+}
+
+#[derive(Default)]
 pub struct Canvas {
     tex: Option<TextureHandle>,
-    checker: Option<TextureHandle>,
-    tex_key: (u64, usize, u64, (u32, u32)),
+    tex_key: Option<TexKey>,
+    checker: Checker,
     stroke: Option<Stroke_>,
     preview_rev: u64,
     pan_drag: bool,
-}
-
-impl Default for Canvas {
-    fn default() -> Self {
-        Self { tex: None, checker: None, tex_key: (u64::MAX, 0, 0, (0, 0)), stroke: None, preview_rev: 0, pan_drag: false }
-    }
 }
 
 /// What the canvas asks the app to do after a frame (things it cannot do itself).
@@ -76,10 +84,10 @@ impl Canvas {
             }
 
         // ---- render ----
-        self.draw_checker(ui.ctx(), &painter, sprite_rect, st.view.zoom);
+        self.checker.paint(ui.ctx(), &painter, sprite_rect);
         self.update_texture(ui.ctx(), doc, st);
         if let Some(tex) = &self.tex {
-            painter.image(tex.id(), sprite_rect, ERect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(tex.id(), sprite_rect, FULL_UV, Color32::WHITE);
         }
         if st.view.show_grid && st.view.zoom >= 8.0 {
             draw_grid(&painter, sprite_rect, st.view.zoom, w, h, rect);
@@ -254,30 +262,24 @@ impl Canvas {
     }
 
     fn update_texture(&mut self, ctx: &egui::Context, doc: &Document, st: &EditorState) {
-        let (w, h) = (doc.sprite.width(), doc.sprite.height());
-        let key = (doc.revision(), st.active_frame, self.preview_rev, (w, h));
-        if self.tex.is_some() && key == self.tex_key {
+        let onion = (st.onion.enabled && !st.playback.playing).then_some((st.onion.before, st.onion.after, st.onion.opacity.to_bits()));
+        let key = TexKey { revision: doc.revision(), frame: st.active_frame, stroke_rev: self.preview_rev, onion };
+        if self.tex.is_some() && self.tex_key.as_ref() == Some(&key) {
             return;
         }
-        self.tex_key = key;
         let Ok(frame) = doc.frame_id(st.active_frame) else { return };
         let preview = self.stroke.as_ref().filter(|s| s.tool != Tool::Select).map(|s| (s.layer, render_stroke(s, st)));
-        let img = gp_core::composite::composite_with(&doc.sprite, frame, preview.as_ref().map(|(l, b)| (*l, b)));
-        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.to_rgba8());
-        match &mut self.tex {
-            Some(t) => t.set(color, TextureOptions::NEAREST),
-            None => self.tex = Some(ctx.load_texture("canvas", color, TextureOptions::NEAREST)),
-        }
-    }
-
-    fn draw_checker(&mut self, ctx: &egui::Context, painter: &egui::Painter, r: ERect, _zoom: f32) {
-        let tex = self.checker.get_or_insert_with(|| {
-            let (a, b) = (Color32::from_gray(204), Color32::from_gray(160));
-            ctx.load_texture("checker", egui::ColorImage::new([2, 2], vec![a, b, b, a]), TextureOptions::NEAREST_REPEAT)
-        });
-        // 8-point squares in screen space regardless of zoom.
-        let uv = ERect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / 16.0, r.height() / 16.0));
-        painter.image(tex.id(), r, uv, Color32::WHITE);
+        let current = gp_core::composite::composite_with(&doc.sprite, frame, preview.as_ref().map(|(l, b)| (*l, b)));
+        let img = match onion {
+            Some((before, after, _)) => {
+                let mut under = gp_core::composite::onion_skin(&doc.sprite, st.active_frame, before as usize, after as usize, st.onion.opacity);
+                gp_core::composite::blend_onto(&mut under, &current, 1.0);
+                under
+            }
+            None => current,
+        };
+        upload(ctx, "canvas", &img, &mut self.tex);
+        self.tex_key = Some(key);
     }
 }
 
@@ -332,11 +334,7 @@ fn render_stroke(s: &Stroke_, st: &EditorState) -> PixelBuffer {
 }
 
 fn sprite_rect(canvas: ERect, st: &EditorState, w: u32, h: u32) -> ERect {
-    let size = vec2(w as f32, h as f32) * st.view.zoom;
-    let center = canvas.center() + st.view.pan;
-    // Snap to whole screen points so pixels stay crisp.
-    let min = (center - size / 2.0).round();
-    ERect::from_min_size(min, size)
+    centered_rect(canvas.center() + st.view.pan, vec2(w as f32, h as f32) * st.view.zoom)
 }
 
 pub fn fit(st: &mut EditorState, rect: ERect, w: u32, h: u32) {

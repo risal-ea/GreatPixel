@@ -271,28 +271,58 @@ impl Document {
 
     /// Inserts a frame after `after_index`. With `copy`, the source frame's cels are duplicated.
     pub fn add_frame(&mut self, owner: Owner, after_index: usize, copy: bool) -> EditResult<FrameId> {
-        self.edit_structure(owner, if copy { "Duplicate frame" } else { "New frame" }, |s| {
-            let src = s.structure.frames.get(after_index).cloned().ok_or(EditError::NoSuchFrame)?;
-            let id = FrameId(s.alloc_id());
-            let at = after_index + 1;
-            s.structure.frames.insert(at, Frame { id, duration_ms: src.duration_ms });
-            if copy {
-                let cels: Vec<_> = s.structure.cels.iter().filter(|c| c.frame == src.id).copied().collect();
-                for c in cels {
-                    let buf = s.cel_data[&c.data].clone();
-                    let data = s.add_data(buf);
-                    s.structure.set_cel(c.layer, id, data);
-                }
+        let src = self.structure().frames.get(after_index).cloned().ok_or(EditError::NoSuchFrame)?;
+        let cels = if copy {
+            self.structure()
+                .cels
+                .iter()
+                .filter(|c| c.frame == src.id)
+                .map(|c| (c.layer, self.sprite.cel_data[&c.data].clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let label = if copy { "Duplicate frame" } else { "New frame" };
+        Ok(self.insert_frames(owner, label, after_index + 1, src.duration_ms, vec![cels])?[0])
+    }
+
+    /// Inserts frames at index `at` (existing frames from `at` shift right). Each entry lists the
+    /// cels of one new frame. Tags spanning the insertion point grow; later tags shift.
+    pub fn insert_frames(
+        &mut self,
+        owner: Owner,
+        label: &str,
+        at: usize,
+        duration_ms: u32,
+        frames: Vec<Vec<(LayerId, PixelBuffer)>>,
+    ) -> EditResult<Vec<FrameId>> {
+        self.edit_structure(owner, label, |s| {
+            if at > s.structure.frames.len() {
+                return Err(EditError::NoSuchFrame);
             }
+            let mut ids = Vec::with_capacity(frames.len());
+            for (offset, cels) in frames.into_iter().enumerate() {
+                let id = FrameId(s.alloc_id());
+                s.structure.frames.insert(at + offset, Frame { id, duration_ms });
+                for (layer, buf) in cels {
+                    if s.structure.layer(layer).is_none() {
+                        return Err(EditError::NoSuchLayer);
+                    }
+                    let data = s.add_data(buf);
+                    s.structure.set_cel(layer, id, data);
+                }
+                ids.push(id);
+            }
+            let n = ids.len();
             for t in &mut s.structure.tags {
                 if at <= t.from {
-                    t.from += 1;
-                    t.to += 1;
+                    t.from += n;
+                    t.to += n;
                 } else if at <= t.to {
-                    t.to += 1;
+                    t.to += n;
                 }
             }
-            Ok(id)
+            Ok(ids)
         })
     }
 
@@ -369,6 +399,19 @@ impl Document {
             }
             s.structure.tags.retain(|t| t.name != tag.name);
             s.structure.tags.push(tag);
+            Ok(())
+        })
+    }
+
+    /// Edits a tag in place (rename, direction, range). Range changes are validated.
+    pub fn update_tag(&mut self, owner: Owner, name: &str, f: impl FnOnce(&mut Tag)) -> EditResult<()> {
+        self.edit_structure(owner, "Tag properties", |s| {
+            let n = s.structure.frames.len();
+            let t = s.structure.tags.iter_mut().find(|t| t.name == name).ok_or_else(|| EditError::Invalid(format!("no tag named {name}")))?;
+            f(t);
+            if t.from > t.to || t.to >= n || t.name.trim().is_empty() {
+                return Err(EditError::Invalid("invalid tag".into()));
+            }
             Ok(())
         })
     }
@@ -498,6 +541,32 @@ mod tests {
         assert_eq!((d.structure().tags[0].from, d.structure().tags[0].to), (2, 2));
         d.remove_frame(Owner::User, 2).unwrap();
         assert!(d.structure().tags.is_empty());
+    }
+
+    #[test]
+    fn insert_frames_is_one_undo_step_and_grows_tags() {
+        let (mut d, l, _) = doc();
+        d.add_frame(Owner::User, 0, false).unwrap();
+        let tag = Tag { name: "walk".into(), from: 0, to: 1, direction: TagDirection::Forward, color: Rgba::WHITE };
+        d.add_tag(Owner::User, tag).unwrap();
+        let bufs = vec![vec![(l, PixelBuffer::filled(8, 8, Rgba::BLACK))], vec![]];
+        let ids = d.insert_frames(Owner::User, "In-between", 1, 80, bufs).unwrap();
+        assert_eq!(d.structure().frames.len(), 4);
+        assert_eq!(d.structure().frame_index(ids[0]), Some(1));
+        assert_eq!(d.structure().tags[0].to, 3);
+        assert_eq!(d.sprite.cel_buffer(l, ids[0]).unwrap().get(0, 0), Some(Rgba::BLACK));
+        d.undo();
+        assert_eq!(d.structure().frames.len(), 2);
+    }
+
+    #[test]
+    fn update_tag_validates() {
+        let (mut d, _, _) = doc();
+        d.add_tag(Owner::User, Tag { name: "a".into(), from: 0, to: 0, direction: TagDirection::Forward, color: Rgba::WHITE }).unwrap();
+        assert!(d.update_tag(Owner::User, "a", |t| t.to = 5).is_err());
+        assert_eq!(d.structure().tags[0].to, 0);
+        d.update_tag(Owner::User, "a", |t| t.direction = TagDirection::PingPong).unwrap();
+        assert_eq!(d.structure().tags[0].direction, TagDirection::PingPong);
     }
 
     #[test]
