@@ -6,6 +6,7 @@ mod aseprite;
 mod gif_export;
 mod godot;
 mod sheet;
+mod tiled;
 mod unity;
 pub mod video;
 
@@ -25,10 +26,12 @@ pub enum Format {
     Godot,
     /// Sheet PNG + Unity `.meta` (sliced sprites) + one `.anim` clip per tag.
     Unity,
+    /// Tiled map editor: tilesets (PNG + .tsj/.tsx) and the map (.tmj/.tmx).
+    Tiled,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [Format::SheetJson, Format::Gif, Format::Mp4, Format::Godot, Format::Unity];
+    pub const ALL: [Format; 6] = [Format::SheetJson, Format::Gif, Format::Mp4, Format::Godot, Format::Unity, Format::Tiled];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -37,6 +40,7 @@ impl Format {
             Format::Mp4 => "MP4 video",
             Format::Godot => "Godot 4",
             Format::Unity => "Unity",
+            Format::Tiled => "Tiled map",
         }
     }
 
@@ -111,9 +115,22 @@ pub fn export(sprite: &Sprite, format: Format, opts: &ExportOptions, base: &str)
         Format::Godot => {
             let sheet = sheet::build(sprite, &opts.sheet, opts.tag.as_deref())?;
             let png = format!("{base}.png");
-            let res_path = res_path(&opts.godot_res_dir, &png);
+            let res_path = res_path_of(&opts.godot_res_dir, &png);
             let tres = godot::sprite_frames(sprite, &sheet, &res_path, opts.tag.as_deref());
-            Ok(vec![png_file(&png, &sheet.image)?, OutputFile { name: format!("{base}.tres"), bytes: tres.into_bytes() }])
+            let mut files = vec![png_file(&png, &sheet.image)?, OutputFile { name: format!("{base}.tres"), bytes: tres.into_bytes() }];
+            // Tilesets become Godot TileSet resources next to their PNGs.
+            for ts in &sprite.structure.tilesets {
+                let name = sanitize(&ts.name);
+                let ts_png = format!("{name}_tiles.png");
+                files.push(png_file(&ts_png, &tiled::tileset_image(sprite, ts).0)?);
+                let tres = tiled::godot_tileset(sprite, ts, &res_path_of(&opts.godot_res_dir, &ts_png));
+                files.push(OutputFile { name: format!("{name}_tileset.tres"), bytes: tres.into_bytes() });
+            }
+            Ok(files)
+        }
+        Format::Tiled => {
+            let frame = *sheet::frame_range(sprite, opts.tag.as_deref())?.start();
+            tiled::files(sprite, sprite.structure.frames[frame].id, &base)
         }
         Format::Unity => {
             let sheet = sheet::build(sprite, &opts.sheet, opts.tag.as_deref())?;
@@ -127,7 +144,7 @@ pub fn export(sprite: &Sprite, format: Format, opts: &ExportOptions, base: &str)
 }
 
 /// Joins a Godot `res://` folder and a file name (`res://` itself must keep both slashes).
-fn res_path(dir: &str, file: &str) -> String {
+fn res_path_of(dir: &str, file: &str) -> String {
     let dir = dir.trim();
     let dir = if dir.is_empty() { "res://" } else { dir };
     if dir.ends_with('/') { format!("{dir}{file}") } else { format!("{dir}/{file}") }
@@ -221,10 +238,10 @@ mod tests {
 
     #[test]
     fn godot_res_paths() {
-        assert_eq!(res_path("res://", "a.png"), "res://a.png");
-        assert_eq!(res_path("res://sprites", "a.png"), "res://sprites/a.png");
-        assert_eq!(res_path("res://sprites/", "a.png"), "res://sprites/a.png");
-        assert_eq!(res_path("", "a.png"), "res://a.png");
+        assert_eq!(res_path_of("res://", "a.png"), "res://a.png");
+        assert_eq!(res_path_of("res://sprites", "a.png"), "res://sprites/a.png");
+        assert_eq!(res_path_of("res://sprites/", "a.png"), "res://sprites/a.png");
+        assert_eq!(res_path_of("", "a.png"), "res://a.png");
     }
 
     #[test]

@@ -78,6 +78,7 @@ impl ExportPanel {
                     ui.add(egui::DragValue::new(&mut sh.scale).range(1..=16).suffix("×"));
                     ui.end_row();
                 }
+                Format::Tiled => {}
                 Format::Gif | Format::Mp4 => {
                     ui.label("Scale");
                     ui.add(egui::DragValue::new(&mut s.opts.anim_scale).range(1..=32).suffix("×"));
@@ -163,5 +164,6 @@ fn description(f: Format) -> &'static str {
         Format::Mp4 => "H.264 video for sharing; variable frame durations are kept. Needs ffmpeg.",
         Format::Godot => "PNG sheet + SpriteFrames .tres (one animation per tag). Put both in your project and use an AnimatedSprite2D.",
         Format::Unity => "PNG sheet + .meta (sliced, point-filtered sprites) + an .anim clip per tag. Copy all files into Assets/.",
+        Format::Tiled => "Tilesets (PNG + .tsj/.tsx) and the map (.tmj/.tmx) from the first exported frame; pixel layers become image layers.",
     }
 }

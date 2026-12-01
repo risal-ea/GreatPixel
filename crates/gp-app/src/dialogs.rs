@@ -55,6 +55,32 @@ pub fn new_sprite(ctx: &egui::Context, w: &mut u32, h: &mut u32) -> Choice {
         .inner
 }
 
+pub fn new_tileset(ctx: &egui::Context, name: &mut String, size: &mut (u32, u32)) -> Choice {
+    egui::Modal::new(egui::Id::unique("new_tileset"))
+        .show(ctx, |ui| {
+            ui.heading("New tileset");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(name);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Tile size");
+                for s in [8, 16, 24, 32, 48, 64] {
+                    if ui.selectable_label(*size == (s, s), format!("{s}×{s}")).clicked() {
+                        *size = (s, s);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut size.0).range(1..=512).prefix("w "));
+                ui.add(egui::DragValue::new(&mut size.1).range(1..=512).prefix("h "));
+            });
+            modal_buttons(ui, "Create")
+        })
+        .inner
+}
+
 pub fn replace_color(ctx: &egui::Context, from: &mut Rgba, to: &mut Rgba) -> Choice {
     egui::Modal::new(egui::Id::unique("replace_color"))
         .show(ctx, |ui| {

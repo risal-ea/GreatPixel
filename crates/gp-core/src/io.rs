@@ -2,7 +2,8 @@
 
 use crate::{
     buffer::PixelBuffer,
-    sprite::{CelDataId, Sprite, Structure},
+    sprite::{LayerKind, Sprite, Structure},
+    tiles::TileGrid,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,6 +67,12 @@ pub fn write_gpx<W: Write + Seek>(sprite: &Sprite, w: W) -> Result<(), IoError> 
         zip.start_file(format!("cels/{}.png", id.0), stored)?;
         zip.write_all(&encode_png(&sprite.cel_data[&id])?)?;
     }
+    let mut ids: Vec<_> = sprite.tile_data.keys().copied().collect();
+    ids.sort();
+    for id in ids {
+        zip.start_file(format!("tilemaps/{}.json", id.0), opts)?;
+        zip.write_all(&serde_json::to_vec(&sprite.tile_data[&id])?)?;
+    }
     zip.finish()?;
     Ok(())
 }
@@ -89,22 +96,36 @@ pub fn read_gpx<R: Read + Seek>(r: R) -> Result<Sprite, IoError> {
         return Err(IoError::TooNew(manifest.version));
     }
     let st = manifest.structure;
-    let mut data = HashMap::new();
-    for cel in &st.cels {
-        if data.contains_key(&cel.data) {
+    let mut read = |name: String| -> Result<Vec<u8>, IoError> {
+        let mut bytes = Vec::new();
+        zip.by_name(&name).map_err(|_| IoError::Corrupt(format!("missing {name}")))?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let (mut pixels, mut tiles) = (HashMap::new(), HashMap::new());
+    // Pixel blocks: pixel cels (canvas-sized) and tileset tiles (tile-sized).
+    let tilemap_layers: Vec<_> = st.layers.iter().filter(|l| l.kind != LayerKind::Pixel).map(|l| l.id).collect();
+    let pixel_blocks = st
+        .cels
+        .iter()
+        .filter(|c| !tilemap_layers.contains(&c.layer))
+        .map(|c| (c.data, (st.width, st.height)))
+        .chain(st.tilesets.iter().flat_map(|t| t.tiles.iter().map(move |&d| (d, (t.tile_w, t.tile_h)))));
+    for (id, size) in pixel_blocks {
+        if pixels.contains_key(&id) {
             continue;
         }
-        let mut bytes = Vec::new();
-        zip.by_name(&format!("cels/{}.png", cel.data.0))
-            .map_err(|_| IoError::Corrupt(format!("missing pixels for cel {}", cel.data.0)))?
-            .read_to_end(&mut bytes)?;
-        let buf = decode_png(&bytes)?;
-        if (buf.width(), buf.height()) != (st.width, st.height) {
-            return Err(IoError::Corrupt(format!("cel {} has the wrong size", cel.data.0)));
+        let buf = decode_png(&read(format!("cels/{}.png", id.0))?)?;
+        if (buf.width(), buf.height()) != size {
+            return Err(IoError::Corrupt(format!("pixel block {} has the wrong size", id.0)));
         }
-        data.insert(CelDataId(cel.data.0), buf);
+        pixels.insert(id, buf);
     }
-    Ok(Sprite::from_parts(st, data))
+    for c in st.cels.iter().filter(|c| tilemap_layers.contains(&c.layer)) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = tiles.entry(c.data) {
+            slot.insert(serde_json::from_slice::<TileGrid>(&read(format!("tilemaps/{}.json", c.data.0))?)?);
+        }
+    }
+    Ok(Sprite::from_parts(st, pixels, tiles))
 }
 
 pub fn encode_png(buf: &PixelBuffer) -> Result<Vec<u8>, IoError> {
@@ -157,6 +178,23 @@ mod tests {
         assert_eq!(loaded.cel_buffer(l, f), d.sprite.cel_buffer(l, f));
         // Linked cels still share one pixel block.
         assert_eq!(loaded.cel_data.len(), 1);
+    }
+
+    #[test]
+    fn tiles_round_trip() {
+        let mut d = Document::new(8, 8);
+        let ts = d.add_tileset(Owner::User, "t", 4, 4).unwrap();
+        d.add_tiles(Owner::User, ts, vec![PixelBuffer::filled(4, 4, Rgba::WHITE)]).unwrap();
+        let map = d.add_tilemap_layer(Owner::User, "Map", ts, None).unwrap();
+        let f = d.frame_id(0).unwrap();
+        d.set_tiles(Owner::User, map, f, &[(1, 1, Some(0))]).unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        write_gpx(&d.sprite, &mut bytes).unwrap();
+        bytes.set_position(0);
+        let loaded = read_gpx(bytes).unwrap();
+        assert_eq!(loaded.structure, d.sprite.structure);
+        assert_eq!(loaded.tile_grid(map, f), d.sprite.tile_grid(map, f));
+        assert_eq!(crate::composite::composite_frame(&loaded, f).get(5, 5), Some(Rgba::WHITE));
     }
 
     #[test]

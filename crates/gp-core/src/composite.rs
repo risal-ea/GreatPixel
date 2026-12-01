@@ -1,33 +1,35 @@
+use std::borrow::Cow;
+
 use crate::{
     buffer::PixelBuffer,
     color::Rgba,
-    sprite::{FrameId, LayerId, Sprite},
+    sprite::{FrameId, Layer, LayerId, Sprite},
 };
 
 /// Composites visible layers of one frame, bottom to top.
 pub fn composite_frame(sprite: &Sprite, frame: FrameId) -> PixelBuffer {
-    composite_by(sprite, |layer| sprite.cel_buffer(layer, frame))
+    composite_by(sprite, |layer| sprite.layer_image(layer, frame))
 }
 
 /// Like [`composite_frame`], but `replace` stands in for one layer's cel (used for live stroke previews).
 pub fn composite_with(sprite: &Sprite, frame: FrameId, replace: Option<(LayerId, &PixelBuffer)>) -> PixelBuffer {
     composite_by(sprite, |layer| match replace {
-        Some((id, b)) if id == layer => Some(b),
-        _ => sprite.cel_buffer(layer, frame),
+        Some((id, b)) if id == layer.id => Some(Cow::Borrowed(b)),
+        _ => sprite.layer_image(layer, frame),
     })
 }
 
 /// Composites cels that are not (yet) in the sprite, e.g. planned in-between frames.
 pub fn composite_cels(sprite: &Sprite, cels: &[(LayerId, PixelBuffer)]) -> PixelBuffer {
-    composite_by(sprite, |layer| cels.iter().find(|(id, _)| *id == layer).map(|(_, b)| b))
+    composite_by(sprite, |layer| cels.iter().find(|(id, _)| *id == layer.id).map(|(_, b)| Cow::Borrowed(b)))
 }
 
-/// The single compositing loop: visible layers bottom to top, each cel supplied by `cel`.
-pub fn composite_by<'a>(sprite: &Sprite, cel: impl Fn(LayerId) -> Option<&'a PixelBuffer>) -> PixelBuffer {
+/// The single compositing loop: visible layers bottom to top, each layer's image supplied by `image`.
+pub fn composite_by<'a>(sprite: &Sprite, image: impl Fn(&Layer) -> Option<Cow<'a, PixelBuffer>>) -> PixelBuffer {
     let mut out = PixelBuffer::new(sprite.width(), sprite.height());
     for layer in sprite.structure.layers.iter().filter(|l| l.visible) {
-        if let Some(b) = cel(layer.id) {
-            blend_onto(&mut out, b, layer.opacity);
+        if let Some(b) = image(layer) {
+            blend_onto(&mut out, &b, layer.opacity);
         }
     }
     out
@@ -82,7 +84,7 @@ pub fn composite_pixel(sprite: &Sprite, frame: FrameId, x: i32, y: i32) -> Optio
     }
     let mut out = Rgba::TRANSPARENT;
     for layer in sprite.structure.layers.iter().filter(|l| l.visible) {
-        if let Some(c) = sprite.cel_buffer(layer.id, frame).and_then(|b| b.get(x, y))
+        if let Some(c) = sprite.layer_pixel(layer, frame, x, y)
             && c.a != 0
         {
             out = c.over(out, layer.opacity);

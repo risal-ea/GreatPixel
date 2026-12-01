@@ -264,6 +264,11 @@ mod tests {
             "set_palette" => C(Cmd::LoadPalette),
             "add_palette_colors" => C(Cmd::AddFgToPalette),
             "generate_inbetweens" => C(Cmd::InBetween),
+            "create_tileset" => C(Cmd::NewTileset),
+            "add_tiles" => C(Cmd::AddTilesFromSelection),
+            "make_tileset_variants" => C(Cmd::MakeTileVariants),
+            "add_tilemap_layer" => C(Cmd::NewTilemapLayer),
+            "place_tiles" => Panel("Tile brush: Pencil/Eraser/Fill on a tilemap layer"),
             _ => return None,
         })
     }

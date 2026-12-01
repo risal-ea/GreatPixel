@@ -48,6 +48,8 @@ pub struct Canvas {
     stroke: Option<Stroke_>,
     preview_rev: u64,
     pan_drag: bool,
+    /// Last grid cell of an in-progress tile stroke (the stroke is one open undo transaction).
+    tile_stroke: Option<(i32, i32)>,
 }
 
 /// What the canvas asks the app to do after a frame (things it cannot do itself).
@@ -60,7 +62,7 @@ pub struct CanvasOutput {
 
 impl Canvas {
     pub fn is_drawing(&self) -> bool {
-        self.stroke.is_some()
+        self.stroke.is_some() || self.tile_stroke.is_some()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document, st: &mut EditorState, workspace_bg: Color32, overlay: &Overlay) -> CanvasOutput {
@@ -102,6 +104,10 @@ impl Canvas {
             draw_grid(&painter, sprite_rect, st.view.zoom, w, h, rect);
         }
         painter.rect_stroke(sprite_rect, 0.0, Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Outside);
+        if let Some(ts) = doc.structure().layer_tileset(st.active_layer) {
+            let accent = ui.visuals().selection.stroke.color;
+            Self::draw_tile_grid(&painter, sprite_rect, st.view.zoom, (ts.tile_w, ts.tile_h), (w, h), hover, accent);
+        }
 
         // Selection marquee (follows an in-progress Move).
         let sel = match &self.stroke {
@@ -172,6 +178,12 @@ impl Canvas {
     ) -> Result<(), AppError> {
         let Some(pos) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return Ok(()) };
         let p = to_px(pos);
+        if let Some(ts) = doc.structure().layer_tileset(st.active_layer)
+            && matches!(st.tool, Tool::Pencil | Tool::Eraser | Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Fill | Tool::Eyedropper)
+        {
+            let tile = (ts.tile_w as i32, ts.tile_h as i32);
+            return self.handle_tile_input(ui, resp, doc, st, p, tile);
+        }
         let (alt, secondary) = ui.input(|i| (i.modifiers.alt, i.pointer.secondary_down() || i.pointer.secondary_released()));
         let frame = doc.frame_id(st.active_frame)?;
         let tool = if alt && st.tool.is_brush() || alt && st.tool == Tool::Fill { Tool::Eyedropper } else { st.tool };
@@ -300,6 +312,76 @@ impl Canvas {
 }
 
 impl Canvas {
+    /// Tile brush on a tilemap layer: draw/erase cells (drags are one undo step), fill regions,
+    /// pick the tile under the cursor (Eyedropper or Alt), right-click erases.
+    fn handle_tile_input(&mut self, ui: &egui::Ui, resp: &egui::Response, doc: &mut Document, st: &mut EditorState, p: Pt, (tw, th): (i32, i32)) -> Result<(), AppError> {
+        let frame = doc.frame_id(st.active_frame)?;
+        let cell = (p.0.div_euclid(tw), p.1.div_euclid(th));
+        let (alt, secondary, down) = ui.input(|i| (i.modifiers.alt, i.pointer.secondary_down(), i.pointer.any_down()));
+        let active = resp.is_pointer_button_down_on() || resp.clicked() || resp.secondary_clicked();
+        if !active {
+            if self.tile_stroke.take().is_some() && !down {
+                doc.commit();
+            }
+            return Ok(());
+        }
+        let grid = doc.sprite.tile_grid(st.active_layer, frame);
+        if st.tool == Tool::Eyedropper || alt {
+            if let Some(t) = grid.and_then(|g| g.get(cell.0.max(0) as u32, cell.1.max(0) as u32)) {
+                st.tile = t;
+            }
+            return Ok(());
+        }
+        let tile = (st.tool != Tool::Eraser && !secondary).then_some(st.tile);
+        if st.tool == Tool::Fill {
+            if resp.clicked() || resp.secondary_clicked() {
+                let cells: Vec<_> = match grid {
+                    Some(g) if cell.0 >= 0 && cell.1 >= 0 => g.flood(cell.0 as u32, cell.1 as u32).into_iter().map(|(c, r)| (c, r, tile)).collect(),
+                    _ => vec![(cell.0.max(0) as u32, cell.1.max(0) as u32, tile)],
+                };
+                doc.set_tiles(Owner::User, st.active_layer, frame, &cells)?;
+            }
+            return Ok(());
+        }
+        // Brush: walk the cells between the last and current position so fast drags leave no gaps.
+        let from = match self.tile_stroke {
+            Some(last) => last,
+            None => {
+                doc.begin(Owner::User, "Place tiles");
+                cell
+            }
+        };
+        let cells: Vec<_> = raster::line(from.0, from.1, cell.0, cell.1)
+            .into_iter()
+            .filter(|&(c, r)| c >= 0 && r >= 0)
+            .map(|(c, r)| (c as u32, r as u32, tile))
+            .collect();
+        self.tile_stroke = Some(cell);
+        let result = doc.set_tiles(Owner::User, st.active_layer, frame, &cells);
+        if resp.clicked() || resp.secondary_clicked() || resp.drag_stopped() {
+            self.tile_stroke = None;
+            doc.commit();
+        }
+        result?;
+        Ok(())
+    }
+
+    /// Tile grid lines and the hovered cell, while a tilemap layer is active.
+    fn draw_tile_grid(painter: &egui::Painter, sprite: ERect, zoom: f32, (tw, th): (u32, u32), (w, h): (u32, u32), hover: Option<Pt>, accent: Color32) {
+        let stroke = Stroke::new(1.0, accent.gamma_multiply(0.35));
+        for x in (tw..w).step_by(tw as usize) {
+            painter.vline(sprite.min.x + x as f32 * zoom, sprite.y_range(), stroke);
+        }
+        for y in (th..h).step_by(th as usize) {
+            painter.hline(sprite.x_range(), sprite.min.y + y as f32 * zoom, stroke);
+        }
+        if let Some((x, y)) = hover.filter(|&(x, y)| x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h) {
+            let (c, r) = (x as u32 / tw, y as u32 / th);
+            let cell = ERect::from_min_size(sprite.min + vec2((c * tw) as f32, (r * th) as f32) * zoom, vec2(tw as f32, th as f32) * zoom);
+            painter.rect_stroke(cell, 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+        }
+    }
+
     /// Agent cursor, approval ghost and the Accept/Reject bar. Returns the user's choice.
     fn agent_overlay(&mut self, ui: &egui::Ui, painter: &egui::Painter, canvas: ERect, sprite: ERect, zoom: f32, overlay: &Overlay) -> Option<Cmd> {
         if let Some(((x, y), color, name)) = overlay.cursor {

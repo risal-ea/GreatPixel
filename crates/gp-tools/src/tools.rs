@@ -7,7 +7,7 @@ use crate::{
     tool,
 };
 use gp_core::{
-    EditError, FrameId, LayerId, Palette, PixelBuffer, Rect, Rgba, Tag, TagDirection, composite, io::encode_png, raster, transform,
+    EditError, FrameId, LayerId, Palette, PixelBuffer, Rect, Rgba, Tag, TagDirection, TilesetId, composite, io::encode_png, raster, transform,
 };
 use gp_inbetween::TweenMode;
 use schemars::JsonSchema;
@@ -40,6 +40,11 @@ pub fn all() -> Vec<ToolSpec> {
         tool("set_palette", "Set palette", Edit, "Replaces the whole palette.", set_palette),
         tool("add_palette_colors", "Add palette colors", Edit, "Appends colors to the palette (duplicates are skipped).", add_palette_colors),
         tool("generate_inbetweens", "Generate in-betweens", Edit, "Inserts frames between two keyframes, interpolated per layer, right after `from`.", generate_inbetweens),
+        tool("create_tileset", "Create tileset", Edit, "Creates an empty tileset with a fixed tile size.", create_tileset),
+        tool("add_tiles", "Add tiles", Edit, "Appends tiles to a tileset. Each tile is text rows (same encoding as draw_grid) exactly tile-sized. Returns the new tile indices.", add_tiles),
+        tool("make_tileset_variants", "Make tile edge variants", Edit, "From one tile, adds the 9-tile terrain set (corners, edges, center) with a 1px border of `color`. Indices come back in order TL, T, TR, L, C, R, BL, B, BR.", make_tileset_variants),
+        tool("add_tilemap_layer", "Add tilemap layer", Edit, "Adds a layer whose cels are grids of tiles from a tileset.", add_tilemap_layer),
+        tool("place_tiles", "Place tiles", Edit, "Places tiles on a tilemap layer by grid cell (column, row). `tile: null` clears a cell.", place_tiles),
     ]
 }
 
@@ -132,7 +137,11 @@ fn document_info(ctx: &mut Ctx, _: NoArgs) -> ToolResult {
         "width": s.width,
         "height": s.height,
         "palette": s.palette.colors.iter().map(|c| c.to_hex()).collect::<Vec<_>>(),
-        "layers_top_to_bottom": s.layers.iter().rev().map(|l| json!({"name": l.name, "id": format!("#{}", l.id.0), "visible": l.visible, "locked": l.locked, "opacity": l.opacity})).collect::<Vec<_>>(),
+        "layers_top_to_bottom": s.layers.iter().rev().map(|l| {
+            let kind = s.layer_tileset(l.id).map_or_else(|| json!("pixel"), |t| json!({"tilemap": t.name}));
+            json!({"name": l.name, "id": format!("#{}", l.id.0), "kind": kind, "visible": l.visible, "locked": l.locked, "opacity": l.opacity})
+        }).collect::<Vec<_>>(),
+        "tilesets": s.tilesets.iter().map(|t| json!({"name": t.name, "id": format!("#{}", t.id.0), "tile_w": t.tile_w, "tile_h": t.tile_h, "tiles": t.tiles.len()})).collect::<Vec<_>>(),
         "frames": s.frames.iter().enumerate().map(|(i, f)| json!({"frame": i + 1, "duration_ms": f.duration_ms})).collect::<Vec<_>>(),
         "tags": s.tags.iter().map(|t| json!({"name": t.name, "from": t.from + 1, "to": t.to + 1, "direction": format!("{:?}", t.direction)})).collect::<Vec<_>>(),
         "pixel_legend": Legend::from_palette(&s.palette).describe(),
@@ -158,8 +167,8 @@ fn read_pixels(ctx: &mut Ctx, a: ReadPixels) -> ToolResult {
     let (_, f) = frame(ctx, a.frame)?;
     let buf = match &a.layer {
         Some(name) => {
-            let l = layer(ctx, name)?;
-            ctx.doc.sprite.cel_buffer(l, f).cloned().unwrap_or_else(|| PixelBuffer::new(ctx.doc.sprite.width(), ctx.doc.sprite.height()))
+            let l = ctx.doc.layer(layer(ctx, name)?)?;
+            ctx.doc.sprite.layer_image(l, f).map(|c| c.into_owned()).unwrap_or_else(|| PixelBuffer::new(ctx.doc.sprite.width(), ctx.doc.sprite.height()))
         }
         None => composite::composite_frame(&ctx.doc.sprite, f),
     };
@@ -589,6 +598,120 @@ fn generate_inbetweens(ctx: &mut Ctx, a: Inbetweens) -> ToolResult {
     Ok(ToolOutput::text(format!("Inserted {} frame(s) after frame {}; the old frame {} is now frame {}.", a.count, a.from, a.to, a.to + a.count)))
 }
 
+// ---------- tiles ----------
+
+/// Tileset by name (case-insensitive) or `#id`.
+fn tileset(ctx: &Ctx, name: &str) -> Result<TilesetId, ToolError> {
+    let s = ctx.doc.structure();
+    let id = name.strip_prefix('#').and_then(|n| n.parse().ok()).map(TilesetId);
+    s.tilesets
+        .iter()
+        .find(|t| Some(t.id) == id || t.name.eq_ignore_ascii_case(name))
+        .map(|t| t.id)
+        .ok_or_else(|| bad(format!("no tileset \"{name}\"; tilesets: {}", s.tilesets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "))))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CreateTileset {
+    name: String,
+    tile_w: u32,
+    tile_h: u32,
+}
+
+fn create_tileset(ctx: &mut Ctx, a: CreateTileset) -> ToolResult {
+    ctx.doc.add_tileset(ctx.owner, &a.name, a.tile_w, a.tile_h)?;
+    Ok(ToolOutput::text(format!("Created tileset \"{}\" ({}×{} tiles).", a.name, a.tile_w, a.tile_h)))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct AddTiles {
+    tileset: String,
+    /// Each tile: `tile_h` rows of `tile_w` characters (legend = document palette, '.' = transparent).
+    tiles: Vec<Vec<String>>,
+}
+
+fn add_tiles(ctx: &mut Ctx, a: AddTiles) -> ToolResult {
+    let id = tileset(ctx, &a.tileset)?;
+    let ts = ctx.doc.structure().tileset(id).expect("found above");
+    let (tw, th) = (ts.tile_w, ts.tile_h);
+    let legend = Legend::from_palette(&ctx.doc.structure().palette);
+    let tiles = a
+        .tiles
+        .iter()
+        .enumerate()
+        .map(|(i, rows)| {
+            if rows.len() != th as usize || rows.iter().any(|r| r.chars().count() != tw as usize) {
+                return Err(bad(format!("tile {i} must be {th} rows of {tw} characters")));
+            }
+            let mut buf = PixelBuffer::new(tw, th);
+            for (x, y, c) in encode::decode(rows, 0, 0, &legend, true).map_err(bad)? {
+                buf.set(x, y, c);
+            }
+            Ok(buf)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let indices = ctx.doc.add_tiles(ctx.owner, id, tiles)?;
+    Ok(ToolOutput::text(format!("Added tiles {indices:?} to \"{}\".", a.tileset)))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TileVariants {
+    tileset: String,
+    /// Index of the base tile.
+    tile: u32,
+    /// Border color.
+    color: String,
+}
+
+fn make_tileset_variants(ctx: &mut Ctx, a: TileVariants) -> ToolResult {
+    let (id, c) = (tileset(ctx, &a.tileset)?, color(ctx, &a.color)?);
+    let indices = ctx.doc.add_edge_variants(ctx.owner, id, a.tile, c)?;
+    Ok(ToolOutput::text(format!("Added edge variants (TL, T, TR, L, C, R, BL, B, BR) as tiles {indices:?}.")))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct AddTilemapLayer {
+    name: String,
+    tileset: String,
+}
+
+fn add_tilemap_layer(ctx: &mut Ctx, a: AddTilemapLayer) -> ToolResult {
+    let id = tileset(ctx, &a.tileset)?;
+    ctx.doc.add_tilemap_layer(ctx.owner, &a.name, id, None)?;
+    Ok(ToolOutput::text(format!("Added tilemap layer \"{}\" using \"{}\".", a.name, a.tileset)))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TileCell {
+    col: u32,
+    row: u32,
+    /// Tile index, or null to clear the cell.
+    tile: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PlaceTiles {
+    layer: String,
+    /// 1-based frame number.
+    frame: usize,
+    cells: Vec<TileCell>,
+}
+
+fn place_tiles(ctx: &mut Ctx, a: PlaceTiles) -> ToolResult {
+    let (l, (fi, f)) = (layer(ctx, &a.layer)?, frame(ctx, a.frame)?);
+    let cells: Vec<_> = a.cells.iter().map(|c| (c.col, c.row, c.tile)).collect();
+    let changed = ctx.doc.set_tiles(ctx.owner, l, f, &cells)?;
+    // Replay tile by tile: every pixel of each placed cell, in placement order.
+    let ts = ctx.doc.structure().layer_tileset(l).expect("set_tiles checked the layer");
+    let (tw, th, w, h) = (ts.tile_w as i32, ts.tile_h as i32, ctx.doc.sprite.width() as i32, ctx.doc.sprite.height() as i32);
+    let pixels = cells
+        .iter()
+        .flat_map(|&(c, r, _)| (0..th).flat_map(move |y| (0..tw).map(move |x| (c as i32 * tw + x, r as i32 * th + y))))
+        .filter(|&(x, y)| x < w && y < h)
+        .collect();
+    Ok(ToolOutput { text: format!("Changed {changed} cell(s) on \"{}\" frame {}.", a.layer, a.frame), effect: Some(Effect { frame: fi, pixels }), image_png: None })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{ToolKind, call, specs};
@@ -653,6 +776,23 @@ mod tests {
         let mid = d.sprite.cel_buffer(d.structure().layers[0].id, d.frame_id(1).unwrap()).unwrap();
         assert_eq!(mid.get(2, 0), Some(Rgba::BLACK));
         assert_eq!(d.structure().tags[0].to, 2);
+    }
+
+    #[test]
+    fn tiles_end_to_end() {
+        let mut d = doc();
+        call(&mut d, AGENT, "create_tileset", json!({"name": "ground", "tile_w": 2, "tile_h": 2})).unwrap();
+        call(&mut d, AGENT, "add_tiles", json!({"tileset": "ground", "tiles": [["00", "00"]]})).unwrap();
+        assert!(call(&mut d, AGENT, "add_tiles", json!({"tileset": "ground", "tiles": [["0"]]})).is_err(), "wrong size");
+        call(&mut d, AGENT, "make_tileset_variants", json!({"tileset": "ground", "tile": 0, "color": "#ffffff"})).unwrap();
+        call(&mut d, AGENT, "add_tilemap_layer", json!({"name": "Map", "tileset": "ground"})).unwrap();
+        let out = call(&mut d, AGENT, "place_tiles", json!({"layer": "Map", "frame": 1, "cells": [{"col": 1, "row": 0, "tile": 0}]})).unwrap();
+        assert_eq!(out.effect.unwrap().pixels.len(), 4);
+        let read = call(&mut d, AGENT, "read_pixels", json!({"frame": 1, "layer": "Map", "x": 2, "y": 0, "w": 2, "h": 1})).unwrap();
+        assert!(read.text.ends_with("00"), "{}", read.text);
+        let info = call(&mut d, AGENT, "get_document_info", json!({})).unwrap();
+        assert!(info.text.contains("\"tiles\": 10"), "{}", info.text);
+        assert!(call(&mut d, AGENT, "draw_pixels", json!({"layer": "Map", "frame": 1, "pixels": [{"x": 0, "y": 0, "color": "0"}]})).is_err());
     }
 
     #[test]

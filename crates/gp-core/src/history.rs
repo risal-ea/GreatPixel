@@ -19,9 +19,17 @@ pub struct PixelPatch {
     pub after: Vec<Rgba>,
 }
 
+/// Tile cells changed in one tilemap cel: (cell index, before, after).
+#[derive(Clone, Debug)]
+pub struct TilePatch {
+    pub data: CelDataId,
+    pub cells: Vec<(usize, u32, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Change {
     Pixels(PixelPatch),
+    Tiles(TilePatch),
     Structure { before: Box<Structure>, after: Box<Structure> },
 }
 

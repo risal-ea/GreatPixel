@@ -93,6 +93,29 @@ fn edit(cmd: Cmd, doc: &mut Document, st: &mut EditorState) -> Result<Handled, A
             doc.set_palette(Owner::User, Palette::default())?;
             DONE
         }
+        Cmd::AddTilesFromSelection => {
+            let (ts, tiles) = (active_tileset(doc, st)?, selection_tiles(doc, st)?);
+            let added = doc.add_tiles(Owner::User, ts, tiles)?;
+            st.tile = added[0];
+            Handled::Yes(Some(format!("Added {} tile(s)", added.len())))
+        }
+        Cmd::UpdateTileFromSelection => {
+            let ts = active_tileset(doc, st)?;
+            let tile = selection_tiles(doc, st)?.swap_remove(0);
+            doc.set_tile_pixels(Owner::User, ts, st.tile, &tile)?;
+            DONE
+        }
+        Cmd::MakeTileVariants => {
+            let ts = active_tileset(doc, st)?;
+            let added = doc.add_edge_variants(Owner::User, ts, st.tile, st.fg)?;
+            Handled::Yes(Some(format!("Added edge variants as tiles {}–{}", added[0], added[added.len() - 1])))
+        }
+        Cmd::NewTilemapLayer => {
+            let ts = active_tileset(doc, st)?;
+            let name = format!("Tiles {}", doc.structure().layers.len() + 1);
+            st.active_layer = doc.add_tilemap_layer(Owner::User, &name, ts, Some(layer))?;
+            DONE
+        }
         Cmd::PrevFrame | Cmd::NextFrame | Cmd::FirstFrame | Cmd::LastFrame => {
             let (n, cur) = (doc.structure().frames.len(), st.active_frame);
             st.set_frame(match cmd {
@@ -158,6 +181,27 @@ fn edit(cmd: Cmd, doc: &mut Document, st: &mut EditorState) -> Result<Handled, A
         }
         _ => Handled::No,
     })
+}
+
+fn active_tileset(doc: &Document, st: &EditorState) -> Result<gp_core::TilesetId, AppError> {
+    st.tileset
+        .filter(|&t| doc.structure().tileset(t).is_some())
+        .ok_or_else(|| AppError::Message("Create a tileset first (Tiles panel > New tileset).".into()))
+}
+
+/// Tile-sized pieces of the selection (row by row), cut from the composited current frame.
+fn selection_tiles(doc: &Document, st: &EditorState) -> Result<Vec<PixelBuffer>, AppError> {
+    let ts = doc.structure().tileset(active_tileset(doc, st)?).expect("checked");
+    let (tw, th) = (ts.tile_w, ts.tile_h);
+    let sel = st.selection.ok_or_else(|| AppError::Message(format!("Select a {tw}×{th} area (or a grid of them) first.")))?;
+    if sel.w < tw || sel.h < th {
+        return Err(AppError::Message(format!("The selection is {}×{}; tiles are {tw}×{th}.", sel.w, sel.h)));
+    }
+    let img = gp_core::composite::composite_frame(&doc.sprite, doc.frame_id(st.active_frame)?);
+    Ok((0..sel.h / th)
+        .flat_map(|r| (0..sel.w / tw).map(move |c| Rect::new(sel.x + c * tw, sel.y + r * th, tw, th)))
+        .map(|r| PixelBuffer::from_pixels(tw, th, img.copy_rect(r)).expect("tile-sized"))
+        .collect())
 }
 
 /// Settings for generating frames between two keyframes.
@@ -312,6 +356,25 @@ mod tests {
         let held = plan_inbetweens(&doc, l, &InBetweenParams { from: 0, to: 2, ..p }).unwrap();
         assert_eq!(held[0][0].1.get(2, 0), Some(Rgba::BLACK), "locked layer holds the To keyframe at t = 0.5");
         assert!(plan_inbetweens(&doc, l, &InBetweenParams { from: 2, to: 1, ..p }).is_err());
+    }
+
+    #[test]
+    fn tiles_from_selection_slice_a_grid() {
+        let (mut doc, mut st) = setup();
+        let ts = doc.add_tileset(Owner::User, "t", 2, 2).unwrap();
+        st.clamp_to(&doc);
+        assert_eq!(st.tileset, Some(ts));
+        let f = doc.frame_id(0).unwrap();
+        doc.paint(Owner::User, st.active_layer, f, &[(2, 0)], Rgba::BLACK).unwrap();
+        st.selection = Some(Rect::new(0, 0, 4, 2));
+        apply(Cmd::AddTilesFromSelection, &mut doc, &mut st).unwrap().unwrap();
+        let tiles = &doc.structure().tileset(ts).unwrap().tiles;
+        assert_eq!(tiles.len(), 2, "4×2 selection → two 2×2 tiles");
+        assert_eq!(doc.sprite.cel_data[&tiles[1]].get(0, 0), Some(Rgba::BLACK));
+        st.selection = Some(Rect::new(0, 0, 1, 1));
+        assert!(apply(Cmd::AddTilesFromSelection, &mut doc, &mut st).unwrap().is_err(), "too small");
+        apply(Cmd::NewTilemapLayer, &mut doc, &mut st).unwrap().unwrap();
+        assert!(doc.structure().layer_tileset(st.active_layer).is_some());
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod preview;
 mod state;
 mod textures;
 mod theme;
+mod tiles_panel;
 mod timeline;
 mod widgets;
 

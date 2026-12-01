@@ -248,7 +248,11 @@ pub fn layers_panel(
                             }
                         }
                         _ => {
-                            let text = if l.visible { RichText::new(&l.name) } else { RichText::new(&l.name).weak() };
+                            let label = match doc.structure().layer_tileset(l.id) {
+                                Some(t) => format!("{}  [tiles: {}]", l.name, t.name),
+                                None => l.name.clone(),
+                            };
+                            let text = if l.visible { RichText::new(label) } else { RichText::new(label).weak() };
                             let r = ui.add(egui::Label::new(text).sense(Sense::click()).selectable(false));
                             if r.clicked() {
                                 st.active_layer = l.id;

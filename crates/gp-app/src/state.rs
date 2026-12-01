@@ -149,6 +149,9 @@ pub struct EditorState {
     pub playback: Playback,
     /// Frame an agent is working on, with its color (timeline highlight).
     pub agent_marker: Option<(usize, [u8; 3])>,
+    /// Tileset shown in the Tiles panel and the tile the brush places.
+    pub tileset: Option<gp_core::TilesetId>,
+    pub tile: u32,
     pub view: View,
     /// Pixel under the pointer, for the status bar.
     pub hover_px: Option<(i32, i32)>,
@@ -170,6 +173,8 @@ impl EditorState {
             onion: Onion::default(),
             playback: Playback { looping: true, ..Default::default() },
             agent_marker: None,
+            tileset: None,
+            tile: 0,
             view: View::default(),
             hover_px: None,
             status: None,
@@ -214,6 +219,9 @@ impl EditorState {
         self.frame_range = self.frame_range.filter(|&(_, b)| b <= last);
         if self.active_tag.as_ref().is_some_and(|n| !s.tags.iter().any(|t| &t.name == n)) {
             self.active_tag = None;
+        }
+        if self.tileset.is_none_or(|t| s.tileset(t).is_none()) {
+            self.tileset = s.tilesets.first().map(|t| t.id);
         }
     }
 

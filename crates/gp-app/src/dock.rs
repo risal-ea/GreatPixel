@@ -12,6 +12,7 @@ use crate::{
     preview::Preview,
     state::EditorState,
     export_panel::ExportPanel,
+    tiles_panel::TilesPanel,
     timeline::Timeline,
 };
 use egui_dock::{DockState, NodeIndex, TabViewer};
@@ -29,10 +30,11 @@ pub enum Tab {
     Chat,
     Agents,
     Export,
+    Tiles,
 }
 
 impl Tab {
-    pub const OPTIONAL: [Tab; 8] = [Tab::Palette, Tab::Layers, Tab::History, Tab::Timeline, Tab::Preview, Tab::Chat, Tab::Agents, Tab::Export];
+    pub const OPTIONAL: [Tab; 9] = [Tab::Palette, Tab::Layers, Tab::History, Tab::Timeline, Tab::Preview, Tab::Tiles, Tab::Chat, Tab::Agents, Tab::Export];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -45,27 +47,30 @@ impl Tab {
             Tab::Chat => "AI Chat",
             Tab::Agents => "Agents",
             Tab::Export => "Export",
+            Tab::Tiles => "Tiles",
         }
     }
 }
 
 /// Bump when default layouts gain panels, so saved layouts from older versions are replaced once.
-pub const LAYOUT_VERSION: u32 = 4;
+pub const LAYOUT_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Workspace {
     Draw,
     Animate,
+    Tiles,
     Export,
 }
 
 impl Workspace {
-    pub const ALL: [Workspace; 3] = [Workspace::Draw, Workspace::Animate, Workspace::Export];
+    pub const ALL: [Workspace; 4] = [Workspace::Draw, Workspace::Animate, Workspace::Tiles, Workspace::Export];
 
     pub fn name(self) -> &'static str {
         match self {
             Workspace::Draw => "Draw",
             Workspace::Animate => "Animate",
+            Workspace::Tiles => "Tiles",
             Workspace::Export => "Export",
         }
     }
@@ -74,6 +79,7 @@ impl Workspace {
         match self {
             Workspace::Draw => "dock_draw",
             Workspace::Animate => "dock_animate",
+            Workspace::Tiles => "dock_tiles",
             Workspace::Export => "dock_export",
         }
     }
@@ -90,7 +96,8 @@ impl Workspace {
             return dock;
         }
         let column: Vec<(Vec<Tab>, f32)> = match self {
-            Workspace::Draw => vec![(vec![Tab::Palette], 0.25), (vec![Tab::Layers, Tab::History], 0.30), (vec![Tab::Chat, Tab::Agents], 0.45)],
+            Workspace::Draw => vec![(vec![Tab::Palette, Tab::Tiles], 0.25), (vec![Tab::Layers, Tab::History], 0.30), (vec![Tab::Chat, Tab::Agents], 0.45)],
+            Workspace::Tiles => vec![(vec![Tab::Tiles], 0.45), (vec![Tab::Layers, Tab::Palette], 0.30), (vec![Tab::Chat, Tab::Agents], 0.25)],
             Workspace::Animate => vec![
                 (vec![Tab::Preview], 0.28),
                 (vec![Tab::Palette, Tab::Layers, Tab::History], 0.32),
@@ -124,6 +131,7 @@ pub struct Viewer<'a> {
     pub agent_action: Option<PanelAction>,
     pub chat_action: Option<ChatAction>,
     pub export: &'a mut ExportPanel,
+    pub tiles: &'a mut TilesPanel,
     /// The Export button was pressed.
     pub export_requested: bool,
     pub cmds: &'a mut Vec<Cmd>,
@@ -161,6 +169,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Timeline => self.timeline.ui(ui, self.doc, self.st, self.icons, self.cmds),
             Tab::Preview => self.preview.ui(ui, self.doc, self.st, self.icons),
             Tab::Export => self.export_requested |= self.export.ui(ui, self.doc),
+            Tab::Tiles => self.tiles.ui(ui, self.doc, self.st, self.cmds),
             Tab::Chat => {
                 let a = &mut *self.agents;
                 self.chat_action = chat_panel::ui(ui, &mut a.chat, &a.settings.ai, a.settings.ai_enabled, self.st.selection).or(self.chat_action.take());

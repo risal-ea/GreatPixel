@@ -10,6 +10,7 @@ use crate::{
     commands::{Cmd, fuzzy_score},
     dialogs::{self, Choice, Discard},
     export_panel::ExportPanel,
+    tiles_panel::TilesPanel,
     dock::{self, Tab, Viewer, Workspace},
     error::Outcome,
     files,
@@ -41,6 +42,7 @@ enum Dialog {
     None,
     NewSprite { w: u32, h: u32 },
     ReplaceColor { from: Rgba, to: Rgba },
+    NewTileset { name: String, size: (u32, u32) },
     Settings,
     InBetween(Box<dialogs::InBetween>),
     /// Unsaved changes; `then` runs after Save or Don't Save.
@@ -78,8 +80,9 @@ pub struct App {
     agents: Agents,
     workspace: Workspace,
     /// One layout per workspace, indexed like `Workspace::ALL`.
-    docks: [DockState<Tab>; 3],
+    docks: [DockState<Tab>; 4],
     export: ExportPanel,
+    tiles: TilesPanel,
     appearance: Appearance,
     icons: Icons,
     dialog: Dialog,
@@ -104,6 +107,7 @@ impl App {
             workspace: load(cc, KEY_WORKSPACE).unwrap_or(Workspace::Animate),
             docks,
             export: ExportPanel::new(load(cc, KEY_EXPORT).unwrap_or_default()),
+            tiles: TilesPanel::default(),
             timeline: Timeline::default(),
             preview: Preview::default(),
             agents: Agents::new(&cc.egui_ctx, {
@@ -179,6 +183,11 @@ impl App {
             }
             Cmd::Workspace(w) => self.set_workspace(w),
             Cmd::Export => self.set_workspace(Workspace::Export),
+            Cmd::ShowTiles => self.show_tab(Tab::Tiles),
+            Cmd::NewTileset => {
+                let n = self.doc.structure().tilesets.len() + 1;
+                self.show(Dialog::NewTileset { name: format!("Tileset {n}"), size: (16, 16) })
+            }
             Cmd::CommandPalette => {
                 self.palette_ui = CommandPalette { open: true, ..Default::default() };
                 Ok(None)
@@ -428,6 +437,11 @@ impl App {
                 menu_items(ui, &[Cmd::BrushBigger, Cmd::BrushSmaller, Cmd::TogglePixelPerfect, Cmd::ToggleMirrorX, Cmd::ToggleMirrorY, Cmd::SwapColors], cmds);
             });
             ui.menu_button("Palette", |ui| menu_items(ui, &panels::PALETTE_CMDS, cmds));
+            ui.menu_button("Tiles", |ui| {
+                menu_items(ui, &[Cmd::NewTileset, Cmd::AddTilesFromSelection, Cmd::UpdateTileFromSelection, Cmd::MakeTileVariants, Cmd::NewTilemapLayer], cmds);
+                ui.separator();
+                menu_items(ui, &[Cmd::ShowTiles], cmds);
+            });
             if self.agents.settings.ai_enabled {
                 ui.menu_button("Agents", |ui| {
                     menu_items(ui, &[Cmd::ShowChat, Cmd::NewChat], cmds);
@@ -550,6 +564,19 @@ impl App {
                 Choice::Cancel => self.show(Dialog::None),
                 Choice::Pending => Ok(None),
             },
+            Dialog::NewTileset { name, size } => match dialogs::new_tileset(ctx, name, size) {
+                Choice::Ok => {
+                    let (name, (w, h)) = (std::mem::take(name), *size);
+                    self.dialog = Dialog::None;
+                    self.doc.add_tileset(Owner::User, name.trim(), w, h).map(|id| {
+                        self.st.tileset = Some(id);
+                        self.st.tile = 0;
+                        Some(format!("Created tileset \"{}\". Select a {w}×{h} area and choose Add from selection.", name.trim()))
+                    }).map_err(Into::into)
+                }
+                Choice::Cancel => self.show(Dialog::None),
+                Choice::Pending => Ok(None),
+            },
             Dialog::ReplaceColor { from, to } => match dialogs::replace_color(ctx, from, to) {
                 Choice::Ok => {
                     let (f, t) = (*from, *to);
@@ -648,6 +675,7 @@ impl eframe::App for App {
             agent_action: None,
             chat_action: None,
             export: &mut self.export,
+            tiles: &mut self.tiles,
             export_requested: false,
             cmds: &mut cmds,
             icons: &self.icons,

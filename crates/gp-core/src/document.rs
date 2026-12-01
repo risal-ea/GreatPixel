@@ -1,9 +1,10 @@
 use crate::{
     buffer::{PixelBuffer, Rect},
     color::Rgba,
-    history::{Change, Entry, History, Owner, PixelPatch},
+    history::{Change, Entry, History, Owner, PixelPatch, TilePatch},
     palette::Palette,
-    sprite::{CelDataId, Frame, FrameId, Layer, LayerId, Sprite, Structure, Tag},
+    sprite::{CelDataId, Frame, FrameId, Layer, LayerId, LayerKind, Sprite, Structure, Tag, TilesetId},
+    tiles::{EDGE_LAYOUT, TileGrid, Tileset, edge_variant},
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -98,6 +99,9 @@ impl Document {
     /// Returns the cel's data id, creating an empty cel first if the slot is empty.
     fn ensure_cel(&mut self, owner: Owner, layer: LayerId, frame: FrameId) -> EditResult<CelDataId> {
         self.check_editable(layer)?;
+        if self.structure().layer_tileset(layer).is_some() {
+            return Err(EditError::Invalid("this is a tilemap layer: place tiles instead of painting pixels".into()));
+        }
         if self.structure().frame_index(frame).is_none() {
             return Err(EditError::NoSuchFrame);
         }
@@ -165,7 +169,15 @@ impl Document {
             return Err(EditError::Invalid("buffer size does not match canvas".into()));
         }
         let data = self.ensure_cel(owner, layer, frame)?;
-        let buf = self.sprite.cel_data.get_mut(&data).expect("cel data exists");
+        self.patch_data(owner, label, data, new)
+    }
+
+    /// Replaces a pixel block with `new` (same size), recording only the changed area.
+    fn patch_data(&mut self, owner: Owner, label: &str, data: CelDataId, new: &PixelBuffer) -> EditResult<Option<Rect>> {
+        let buf = self.sprite.cel_data.get_mut(&data).ok_or_else(|| EditError::Invalid("missing pixel data".into()))?;
+        if (buf.width(), buf.height()) != (new.width(), new.height()) {
+            return Err(EditError::Invalid("buffer size does not match".into()));
+        }
         let Some(rect) = buf.diff_rect(new) else { return Ok(None) };
         let before = buf.copy_rect(rect);
         let after = new.copy_rect(rect);
@@ -242,9 +254,9 @@ impl Document {
             let new_id = LayerId(s.alloc_id());
             let cels: Vec<_> = s.structure.cels.iter().filter(|c| c.layer == id).copied().collect();
             for c in cels {
-                let buf = s.cel_data[&c.data].clone();
-                let data = s.add_data(buf);
-                s.structure.set_cel(new_id, c.frame, data);
+                if let Some(data) = s.duplicate_data(c.data) {
+                    s.structure.set_cel(new_id, c.frame, data);
+                }
             }
             let idx = s.structure.layer_index(id).unwrap() + 1;
             s.structure.layers.insert(idx, Layer { id: new_id, name: format!("{} copy", src.name), ..src });
@@ -281,18 +293,26 @@ impl Document {
     /// Inserts a frame after `after_index`. With `copy`, the source frame's cels are duplicated.
     pub fn add_frame(&mut self, owner: Owner, after_index: usize, copy: bool) -> EditResult<FrameId> {
         let src = self.structure().frames.get(after_index).cloned().ok_or(EditError::NoSuchFrame)?;
-        let cels = if copy {
-            self.structure()
-                .cels
-                .iter()
-                .filter(|c| c.frame == src.id)
-                .map(|c| (c.layer, self.sprite.cel_data[&c.data].clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let label = if copy { "Duplicate frame" } else { "New frame" };
-        Ok(self.insert_frames(owner, label, after_index + 1, src.duration_ms, vec![cels])?[0])
+        self.begin(owner, label);
+        let result = self.insert_frames(owner, label, after_index + 1, src.duration_ms, vec![Vec::new()]).and_then(|ids| {
+            let id = ids[0];
+            if copy {
+                // Independent copies of every cel (pixels and tilemaps).
+                self.edit_structure(owner, label, |s| {
+                    let cels: Vec<_> = s.structure.cels.iter().filter(|c| c.frame == src.id).copied().collect();
+                    for c in cels {
+                        if let Some(data) = s.duplicate_data(c.data) {
+                            s.structure.set_cel(c.layer, id, data);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(id)
+        });
+        self.commit();
+        result
     }
 
     /// Inserts frames at index `at` (existing frames from `at` shift right). Each entry lists the
@@ -309,10 +329,22 @@ impl Document {
             if at > s.structure.frames.len() {
                 return Err(EditError::NoSuchFrame);
             }
+            // Tilemaps are usually static scenery: new frames link to the neighbouring frame's map.
+            let neighbour = if at > 0 { s.structure.frames.get(at - 1) } else { s.structure.frames.first() }.map(|f| f.id);
+            let held: Vec<(LayerId, CelDataId)> = s
+                .structure
+                .layers
+                .iter()
+                .filter(|l| matches!(l.kind, LayerKind::Tilemap { .. }))
+                .filter_map(|l| Some((l.id, s.structure.cel(l.id, neighbour?)?.data)))
+                .collect();
             let mut ids = Vec::with_capacity(frames.len());
             for (offset, cels) in frames.into_iter().enumerate() {
                 let id = FrameId(s.alloc_id());
                 s.structure.frames.insert(at + offset, Frame { id, duration_ms });
+                for &(layer, data) in &held {
+                    s.structure.set_cel(layer, id, data);
+                }
                 for (layer, buf) in cels {
                     if s.structure.layer(layer).is_none() {
                         return Err(EditError::NoSuchLayer);
@@ -439,6 +471,114 @@ impl Document {
         })
     }
 
+    // ---------- tiles ----------
+
+    pub fn add_tileset(&mut self, owner: Owner, name: &str, tile_w: u32, tile_h: u32) -> EditResult<TilesetId> {
+        if tile_w == 0 || tile_h == 0 || tile_w > 512 || tile_h > 512 {
+            return Err(EditError::Invalid("tile size must be 1–512 px".into()));
+        }
+        self.edit_structure(owner, "New tileset", |s| {
+            let id = TilesetId(s.alloc_id());
+            s.structure.tilesets.push(Tileset { id, name: name.to_owned(), tile_w, tile_h, tiles: Vec::new() });
+            Ok(id)
+        })
+    }
+
+    fn tileset_or_err(&self, id: TilesetId) -> EditResult<&Tileset> {
+        self.structure().tileset(id).ok_or_else(|| EditError::Invalid("no such tileset".into()))
+    }
+
+    /// Appends tiles (each exactly tile-sized); returns their indices.
+    pub fn add_tiles(&mut self, owner: Owner, tileset: TilesetId, tiles: Vec<PixelBuffer>) -> EditResult<Vec<u32>> {
+        let ts = self.tileset_or_err(tileset)?;
+        let (tw, th) = (ts.tile_w, ts.tile_h);
+        if let Some(t) = tiles.iter().find(|t| (t.width(), t.height()) != (tw, th)) {
+            return Err(EditError::Invalid(format!("tile is {}×{}, tileset uses {tw}×{th}", t.width(), t.height())));
+        }
+        self.edit_structure(owner, "Add tile", |s| {
+            let mut indices = Vec::with_capacity(tiles.len());
+            for t in tiles {
+                let data = s.add_data(t);
+                let ts = s.structure.tileset_mut(tileset).expect("checked above");
+                indices.push(ts.tiles.len() as u32);
+                ts.tiles.push(data);
+            }
+            Ok(indices)
+        })
+    }
+
+    /// Redraws an existing tile; every map using it updates.
+    pub fn set_tile_pixels(&mut self, owner: Owner, tileset: TilesetId, index: u32, new: &PixelBuffer) -> EditResult<()> {
+        let data = *self.tileset_or_err(tileset)?.tiles.get(index as usize).ok_or_else(|| EditError::Invalid(format!("no tile {index}")))?;
+        self.history.begin(owner, "Edit tile");
+        let r = self.patch_data(owner, "Edit tile", data, new);
+        self.history.commit();
+        r.map(|_| ())
+    }
+
+    /// Adds the 3×3 terrain set (corners, edges, center) made from tile `base` with a 1px border.
+    pub fn add_edge_variants(&mut self, owner: Owner, tileset: TilesetId, base: u32, color: Rgba) -> EditResult<Vec<u32>> {
+        let ts = self.tileset_or_err(tileset)?;
+        let base = self.sprite.tile(ts, base).cloned().ok_or_else(|| EditError::Invalid(format!("no tile {base}")))?;
+        let variants = EDGE_LAYOUT.iter().map(|&sides| edge_variant(&base, sides, color)).collect();
+        self.add_tiles(owner, tileset, variants)
+    }
+
+    pub fn add_tilemap_layer(&mut self, owner: Owner, name: &str, tileset: TilesetId, above: Option<LayerId>) -> EditResult<LayerId> {
+        self.tileset_or_err(tileset)?;
+        self.edit_structure(owner, "New tilemap layer", |s| {
+            let id = LayerId(s.alloc_id());
+            let st = &mut s.structure;
+            let idx = above.and_then(|a| st.layer_index(a)).map_or(st.layers.len(), |i| i + 1);
+            st.layers.insert(idx, Layer { kind: LayerKind::Tilemap { tileset }, ..Layer::new(id, name) });
+            Ok(id)
+        })
+    }
+
+    /// Places (`Some(tile)`) or clears (`None`) tiles at grid cells. Out-of-grid cells are ignored.
+    /// Returns how many cells changed.
+    pub fn set_tiles(&mut self, owner: Owner, layer: LayerId, frame: FrameId, cells: &[(u32, u32, Option<u32>)]) -> EditResult<usize> {
+        self.check_editable(layer)?;
+        let ts = self.structure().layer_tileset(layer).ok_or_else(|| EditError::Invalid("not a tilemap layer".into()))?;
+        let (tw, th, count) = (ts.tile_w, ts.tile_h, ts.tiles.len() as u32);
+        if let Some(t) = cells.iter().filter_map(|c| c.2).find(|&t| t >= count) {
+            return Err(EditError::Invalid(format!("tileset has no tile {t} (it has {count})")));
+        }
+        if self.structure().frame_index(frame).is_none() {
+            return Err(EditError::NoSuchFrame);
+        }
+        self.history.begin(owner, "Place tiles");
+        let data = match self.structure().cel(layer, frame) {
+            Some(c) => c.data,
+            None => {
+                let (w, h) = (self.sprite.width(), self.sprite.height());
+                self.edit_structure(owner, "New tilemap cel", |s| {
+                    let id = CelDataId(s.alloc_id());
+                    s.tile_data.insert(id, TileGrid::for_canvas(w, h, tw, th));
+                    s.structure.set_cel(layer, frame, id);
+                    Ok(id)
+                })?
+            }
+        };
+        let grid = self.sprite.tile_data.get_mut(&data).expect("tile cel exists");
+        let mut patch = Vec::new();
+        for &(col, row, tile) in cells {
+            let Some(i) = grid.index(col, row) else { continue };
+            let next = tile.map_or(0, |t| t + 1);
+            if grid.cells[i] != next {
+                patch.push((i, grid.cells[i], next));
+                grid.cells[i] = next;
+            }
+        }
+        let n = patch.len();
+        if n > 0 {
+            self.history.record(owner, "Place tiles", Change::Tiles(TilePatch { data, cells: patch }));
+            self.touch();
+        }
+        self.history.commit();
+        Ok(n)
+    }
+
     // ---------- owner-scoped undo ----------
 
     /// Undoes everything `target` did (e.g. one agent session) as a single new history entry by `by`,
@@ -455,8 +595,8 @@ impl Document {
         for (mine, change) in entries.iter().rev().flat_map(|e| e.changes.iter().rev().map(move |c| (e.owner == target, c))) {
             match (mine, change) {
                 (false, Change::Structure { .. }) => structure_pinned = true,
-                (false, Change::Pixels(p)) => {
-                    touched_by_others.insert(p.data);
+                (false, Change::Pixels(PixelPatch { data, .. }) | Change::Tiles(TilePatch { data, .. })) => {
+                    touched_by_others.insert(*data);
                 }
                 (true, Change::Structure { before, after }) => {
                     let created_and_touched =
@@ -482,6 +622,18 @@ impl Document {
                         buf.write_rect(p.rect, &restored);
                         self.history.record(by, label, Change::Pixels(PixelPatch { data: p.data, rect: p.rect, before: current, after: restored }));
                         report.pixels += n;
+                    }
+                }
+                (true, Change::Tiles(p)) => {
+                    let Some(grid) = self.sprite.tile_data.get_mut(&p.data) else { continue };
+                    let restored: Vec<(usize, u32, u32)> =
+                        p.cells.iter().filter(|&&(i, _, after)| grid.cells[i] == after).map(|&(i, before, after)| (i, after, before)).collect();
+                    for &(i, _, now) in &restored {
+                        grid.cells[i] = now;
+                    }
+                    if !restored.is_empty() {
+                        report.pixels += restored.len();
+                        self.history.record(by, label, Change::Tiles(TilePatch { data: p.data, cells: restored }));
                     }
                 }
             }
@@ -517,6 +669,13 @@ impl Document {
                 Change::Pixels(p) => {
                     if let Some(buf) = self.sprite.cel_data.get_mut(&p.data) {
                         buf.write_rect(p.rect, if forward { &p.after } else { &p.before });
+                    }
+                }
+                Change::Tiles(p) => {
+                    if let Some(grid) = self.sprite.tile_data.get_mut(&p.data) {
+                        for &(i, before, after) in &p.cells {
+                            grid.cells[i] = if forward { after } else { before };
+                        }
                     }
                 }
                 Change::Structure { before, after } => {
@@ -664,6 +823,52 @@ mod tests {
         let r = d.revert_owner(agent, Owner::User, "Undo agent");
         assert_eq!(r.skipped, 1);
         assert!(d.layer(a).is_ok() && d.layer(u).is_ok());
+    }
+
+    #[test]
+    fn tiles_place_render_undo_and_follow_new_frames() {
+        let (mut d, _, f) = doc();
+        let ts = d.add_tileset(Owner::User, "ground", 4, 4).unwrap();
+        let idx = d.add_tiles(Owner::User, ts, vec![PixelBuffer::filled(4, 4, Rgba::BLACK)]).unwrap();
+        assert!(d.add_tiles(Owner::User, ts, vec![PixelBuffer::new(3, 3)]).is_err(), "wrong tile size");
+        let map = d.add_tilemap_layer(Owner::User, "Map", ts, None).unwrap();
+        assert_eq!(d.set_tiles(Owner::User, map, f, &[(1, 0, Some(idx[0])), (9, 9, Some(0))]).unwrap(), 1);
+        assert!(d.set_tiles(Owner::User, map, f, &[(0, 0, Some(5))]).is_err(), "unknown tile");
+        let img = crate::composite::composite_frame(&d.sprite, f);
+        assert_eq!(img.get(4, 0), Some(Rgba::BLACK));
+        assert_eq!(img.get(0, 0), Some(Rgba::TRANSPARENT));
+        assert!(d.paint(Owner::User, map, f, &[(0, 0)], Rgba::WHITE).is_err(), "pixels can't be painted on a tilemap layer");
+
+        // Editing the tile updates every placement.
+        d.set_tile_pixels(Owner::User, ts, 0, &PixelBuffer::filled(4, 4, Rgba::WHITE)).unwrap();
+        assert_eq!(crate::composite::composite_frame(&d.sprite, f).get(4, 0), Some(Rgba::WHITE));
+        d.undo();
+        assert_eq!(crate::composite::composite_frame(&d.sprite, f).get(4, 0), Some(Rgba::BLACK));
+
+        // New frames hold the map; duplicated frames get an independent copy.
+        let f2 = d.add_frame(Owner::User, 0, false).unwrap();
+        assert_eq!(d.structure().cel(map, f2).map(|c| c.data), d.structure().cel(map, f).map(|c| c.data));
+        let f3 = d.add_frame(Owner::User, 1, true).unwrap();
+        d.set_tiles(Owner::User, map, f3, &[(1, 0, None)]).unwrap();
+        assert_eq!(d.sprite.tile_grid(map, f).unwrap().get(1, 0), Some(0), "original untouched");
+        d.undo();
+        assert_eq!(d.sprite.tile_grid(map, f3).unwrap().get(1, 0), Some(0));
+    }
+
+    #[test]
+    fn edge_variants_and_agent_tile_revert() {
+        let (mut d, _, f) = doc();
+        let ts = d.add_tileset(Owner::User, "t", 2, 2).unwrap();
+        d.add_tiles(Owner::User, ts, vec![PixelBuffer::new(2, 2)]).unwrap();
+        assert_eq!(d.add_edge_variants(Owner::User, ts, 0, Rgba::WHITE).unwrap(), (1..10).collect::<Vec<_>>());
+        let map = d.add_tilemap_layer(Owner::User, "Map", ts, None).unwrap();
+        d.set_tiles(Owner::User, map, f, &[(0, 0, Some(0))]).unwrap();
+        d.set_tiles(Owner::Agent(3), map, f, &[(1, 0, Some(1)), (0, 0, Some(2))]).unwrap();
+        d.set_tiles(Owner::User, map, f, &[(1, 0, Some(4))]).unwrap();
+        d.revert_owner(Owner::Agent(3), Owner::User, "undo agent");
+        let g = d.sprite.tile_grid(map, f).unwrap();
+        assert_eq!(g.get(0, 0), Some(0), "agent tile reverted");
+        assert_eq!(g.get(1, 0), Some(4), "user's later tile kept");
     }
 
     #[test]

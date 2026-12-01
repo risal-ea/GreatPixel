@@ -40,7 +40,7 @@ impl Timeline {
         controls(ui, doc, st, icons, cmds);
         ui.separator();
         if self.filled.0 != doc.revision() || self.filled.1.is_empty() {
-            self.filled = (doc.revision(), doc.sprite.cel_data.iter().map(|(id, b)| (*id, !b.is_empty())).collect());
+            self.filled = (doc.revision(), doc.structure().cels.iter().map(|c| (c.data, doc.sprite.data_has_content(c.data))).collect());
         }
         // Display order: top layer first.
         let layers: Vec<(LayerId, String, bool)> = doc.structure().layers.iter().rev().map(|l| (l.id, l.name.clone(), l.visible)).collect();
